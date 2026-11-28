@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ type Server struct {
 	Team       string            `yaml:"team"`
 	ASC        ASC               `yaml:"asc"`
 	Apps       map[string]App    `yaml:"apps"`
+	OtherApps  OtherApps         `yaml:"otherApps"` // apps not under apps:, when allowed
 	AllowExec  bool              `yaml:"allowExec"` // every app may exec, as if each set allowExec
 	Path       []string          `yaml:"path"`      // tool directories appended to every job's PATH
 	SizeGuard  SizeGuard         `yaml:"sizeGuard"`
@@ -76,6 +78,31 @@ type ASC struct {
 	KeyID    string `yaml:"keyId"`
 	IssuerID string `yaml:"issuerId"`
 	KeyPath  string `yaml:"keyPath"`
+}
+
+// OtherApps lets the server build apps that apps: doesn't list, so adding an app needs no
+// server.yml change. Every other field is the settings each such app gets, as if it were listed
+// with them; "{app}" in bundleId is replaced with the app's name.
+type OtherApps struct {
+	Allow bool `yaml:"allow"`
+	App   `yaml:",inline"`
+}
+
+// AppPlaceholder in otherApps.bundleId stands for the app's name.
+const AppPlaceholder = "{app}"
+
+// AppFor returns the settings for app: its apps: entry, or otherApps' for any other valid name
+// when otherApps.allow is set.
+func (s *Server) AppFor(name string) (App, bool) {
+	if a, ok := s.Apps[name]; ok {
+		return a, true
+	}
+	if !s.OtherApps.Allow || !appName.MatchString(name) {
+		return App{}, false
+	}
+	a := s.OtherApps.App
+	a.BundleID = strings.ReplaceAll(a.BundleID, AppPlaceholder, name)
+	return a, true
 }
 
 // App is one allowlisted app.
@@ -254,7 +281,7 @@ func setB(dst *Bytes, v Bytes) {
 // SizeGuardFor returns the effective thresholds for app.
 func (s *Server) SizeGuardFor(app string) SizeGuard {
 	base := DefaultSizeGuard().Merge(&s.SizeGuard)
-	if a, ok := s.Apps[app]; ok {
+	if a, ok := s.AppFor(app); ok {
 		return base.Merge(a.SizeGuard)
 	}
 	return base
@@ -308,6 +335,7 @@ func (s *Server) applyDefaults() {
 			a.AllowExec = true
 			s.Apps[name] = a
 		}
+		s.OtherApps.AllowExec = true
 	}
 	if s.Xcode.XcodegenVersion == "" {
 		s.Xcode.XcodegenVersion = "2.46.0"
@@ -355,24 +383,40 @@ func (s *Server) Validate() error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	type entry struct {
+		key string
+		app App
+	}
+	entries := make([]entry, 0, len(names)+1)
 	for _, name := range names {
-		a := s.Apps[name]
+		entries = append(entries, entry{"apps." + name, s.Apps[name]})
 		if !appName.MatchString(name) {
 			errs = append(errs, fmt.Errorf("apps.%s: app names are lowercase letters, digits and dashes", name))
 		}
-		if a.BundleID == "" {
+		if s.Apps[name].BundleID == "" {
 			errs = append(errs, fmt.Errorf("apps.%s.bundleId is required", name))
 		}
+	}
+	if s.OtherApps.Allow {
+		entries = append(entries, entry{"otherApps", s.OtherApps.App})
+		if s.OtherApps.BundleID == "" {
+			errs = append(errs, fmt.Errorf("otherApps.bundleId is required, e.g. com.example.%s", AppPlaceholder))
+		} else if !strings.Contains(s.OtherApps.BundleID, AppPlaceholder) {
+			errs = append(errs, fmt.Errorf("otherApps.bundleId %q must contain %s, or every app would share one bundle id", s.OtherApps.BundleID, AppPlaceholder))
+		}
+	}
+	for _, e := range entries {
+		name, a := e.key, e.app
 		switch a.SigningMode() {
 		case SigningXcodeAccount, SigningAPIKey:
 		case SigningManual:
-			errs = append(errs, fmt.Errorf("apps.%s.signing: manual signing is not implemented yet (docs/design.md M7)", name))
+			errs = append(errs, fmt.Errorf("%s.signing: manual signing is not implemented yet (docs/design.md M7)", name))
 		default:
-			errs = append(errs, fmt.Errorf("apps.%s.signing %q: want xcode-account or api-key", name, a.Signing))
+			errs = append(errs, fmt.Errorf("%s.signing %q: want xcode-account or api-key", name, a.Signing))
 		}
 		for k, v := range a.Secrets {
 			if !strings.HasPrefix(v, "file:") && !strings.HasPrefix(v, "env:") {
-				errs = append(errs, fmt.Errorf("apps.%s.secrets.%s: want file:<path> or env:<NAME>", name, k))
+				errs = append(errs, fmt.Errorf("%s.secrets.%s: want file:<path> or env:<NAME>", name, k))
 			}
 		}
 	}
@@ -429,6 +473,89 @@ type RepoProject struct {
 type RepoCheck struct {
 	Test      bool   `yaml:"test"`
 	Simulator string `yaml:"simulator"` // device type name, e.g. "iPhone 17 Pro"; default: the newest Pro
+	// Groups split the scheme's tests. "default" always runs; the others run when a submit asks
+	// for them (--tests ui). Without groups a check runs every test in the scheme.
+	Groups map[string]TestGroup `yaml:"groups"`
+	// Reuse lets a check join a running check of the same tree from another workspace
+	// (default true; --reuse and --no-reuse override it per submit).
+	Reuse *bool `yaml:"reuse"`
+}
+
+// TestGroup selects tests the way xcodebuild does: a test plan, and/or test identifiers
+// (Target, Target/Class or Target/Class/method) to run only or to skip.
+type TestGroup struct {
+	Plan string   `yaml:"plan"`
+	Only []string `yaml:"only"`
+	Skip []string `yaml:"skip"`
+}
+
+// DefaultTestGroup always runs when a repo defines test groups.
+const DefaultTestGroup = "default"
+
+// AllTestGroups asks for every group.
+const AllTestGroups = "all"
+
+var groupName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// ReuseOrDefault reports whether checks may join a running check of the same tree.
+func (c RepoCheck) ReuseOrDefault() bool { return c.Reuse == nil || *c.Reuse }
+
+// TestGroupNames returns the groups a check runs, in order: "default" first, then the requested
+// ones ("all" means every group). It returns nil when the repo defines no groups and none were
+// asked for, which means: run the scheme's tests as they are.
+func (c RepoCheck) TestGroupNames(requested []string) ([]string, error) {
+	if len(c.Groups) == 0 {
+		if len(requested) > 0 {
+			return nil, fmt.Errorf("%s defines no check.groups, so --tests %s can't be run", RepoFile, strings.Join(requested, ","))
+		}
+		return nil, nil
+	}
+	if !c.Test {
+		return nil, fmt.Errorf("%s: check.groups needs check.test: true", RepoFile)
+	}
+	var extra []string
+	for name := range c.Groups {
+		if name != DefaultTestGroup {
+			extra = append(extra, name)
+		}
+	}
+	slices.Sort(extra)
+	out := []string{DefaultTestGroup}
+	for _, r := range requested {
+		switch {
+		case r == AllTestGroups:
+			for _, name := range extra {
+				if !slices.Contains(out, name) {
+					out = append(out, name)
+				}
+			}
+		case slices.Contains(out, r):
+		default:
+			if _, ok := c.Groups[r]; !ok {
+				return nil, fmt.Errorf("no test group %q in %s (groups: %s, or all)", r, RepoFile, strings.Join(append([]string{DefaultTestGroup}, extra...), ", "))
+			}
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (c RepoCheck) validate() error {
+	if len(c.Groups) == 0 {
+		return nil
+	}
+	if !c.Test {
+		return fmt.Errorf("%s: check.groups needs check.test: true", RepoFile)
+	}
+	if _, ok := c.Groups[DefaultTestGroup]; !ok {
+		return fmt.Errorf("%s: check.groups needs a %q group; it runs on every check", RepoFile, DefaultTestGroup)
+	}
+	for name := range c.Groups {
+		if name == AllTestGroups || !groupName.MatchString(name) {
+			return fmt.Errorf("%s: check.groups: %q is not a usable group name (lower-case letters, digits, - and _; not %q)", RepoFile, name, AllTestGroups)
+		}
+	}
+	return nil
 }
 
 // RepoDevice configures the device verb.
@@ -468,6 +595,9 @@ func LoadRepo(dir string) (*Repo, error) {
 	}
 	if filepath.IsAbs(r.Project.Dir) || strings.Contains(r.Project.Dir, "..") {
 		return nil, fmt.Errorf("%s: project.dir must be a relative path inside the repository", RepoFile)
+	}
+	if err := r.Check.validate(); err != nil {
+		return nil, err
 	}
 	return &r, nil
 }

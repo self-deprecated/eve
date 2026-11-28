@@ -278,9 +278,12 @@ What to Test was set and whether the tester has accepted their invite. Hard cap 
 
 - The **CLI generates** the idempotency key (a UUID) once per submission intent and prints it with
   the job id; an agent retrying a lost response passes the same `--idempotency-key` and gets the
-  same job. Without an explicit key, the server only deduplicates against **non-terminal** jobs
-  with the same app, verb and source digest, so resubmitting after unlocking the phone or
-  accepting an agreement starts a new job.
+  same job.
+- A `check` whose app, uploaded tree and test groups match a **non-terminal** check from another
+  checkout joins it instead of running twice (§21.3 step 2); the same checkout resubmitting means
+  to run again. Other verbs never join, and a resubmit after a job ended always starts a new one.
+  (Before 2026-11-28 this was meant to apply to every verb, but the CLI always sends a key, so it
+  never ran.)
 
 ### 5.5 Restart recovery
 
@@ -462,7 +465,9 @@ released only after job recovery. Names alone never establish ownership. Timed b
 (`renew --for`, capped by the server) support another workflow or a human; settled records never
 trigger another shutdown after an external boot.
 See [operations](operations.md) for configuration and the separate mono-nix shared-host boundary.
-`check.simulator` in eve.yml picks the device type.
+`check.simulator` in eve.yml picks the device type. `check.groups` splits the tests: `default`
+runs on every check and named groups on request (`--tests`), each as its own `xcodebuild test`
+on the same Simulator, stopping after the first group that fails (§21.3 step 1).
 
 ### 6.6 `exec`
 
@@ -841,8 +846,9 @@ Stated plainly, as slipway does:
   unlocked.** Xcode build phases, Swift package plugins and `pre:` commands can read every file the
   user can: other apps' secrets, the ASC key, the owner token. So **any token that can submit a
   build is equivalent to running code as the user on Quartz**, and can ship a binary signed as
-  them to TestFlight. App scopes on tokens are API conveniences, not isolation; `allowExec` only
-  prevents accidents.
+  them to TestFlight. App scopes on tokens are API conveniences, not isolation; `allowExec` and
+  the app allowlist only prevent accidents, which is why `otherApps.allow` (build any app name,
+  with a templated bundle id, 2026-11-28) adds no new trust.
 - Therefore: few tokens, one per machine the user controls; revocation is instant; every job
   records the token name, the `Tailscale-User-Login` (unverified, for audit), the source digest and
   the commit.
@@ -1190,3 +1196,195 @@ created, configs must exist), so a key is only created when it can be stored. Va
 stdin and Doppler's stdout is discarded. Apple serves a key's `.p8` exactly once, so the lane
 writes it to a 0600 `O_EXCL` file in `$XDG_RUNTIME_DIR` (or the temp directory); eve deletes it
 once every config has the key, and otherwise names it in the error.
+
+## 21. Build and test scheduling (2026-11-28; steps 1–2 built, the rest proposed)
+
+**Status:** steps 1 and 2 are built (test groups; workspaces, supersede and joining). Steps 3–6
+are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
+the user's decisions (§21.6). It changes §5.4 (idempotency), §5.6 (one job at a time, later) and
+§6.5 (`check`).
+
+### 21.1 Evidence
+
+From the server's events and test logs for the last 500 jobs (2026-11-22 to 11-28). Several agent
+threads per app submit at once, from different worktrees with different changes, so a newer
+submit of the same app does not make an older one redundant.
+
+- **Waiting and running cost about the same, and the wait is mostly other jobs' UI tests.**
+  Time spent `queued`: 22.9 h (Nov 26, 183 jobs), 24.3 h (Nov 27, 91 jobs), 17.9 h (Nov 28, 64
+  jobs), a mean of 7.5–17 min per job and a worst case of 1 h 52 min. On Nov 27 the worker was
+  busy 21.5 of 24 hours, a mean of 14 min per job.
+- **UI tests are most of `check`.** keysoutloud (1,953 s): build ~90 s, 466 unit tests 38 s, 81
+  UI tests 1,768 s. Driver (578 s): build ~2 min, 789 unit tests 15 s, 10 running UI tests 400 s.
+  keysoutloud's check grew from ~60 s to ~32 min in four days as UI tests were added. eve
+  could not select tests (before step 1): `TestArgs` had no `-testPlan`, `-only-testing` or
+  `-skip-testing`, and `eve.yml` had only `check.test: true/false`. (Making keysoutloud's UI tests faster is tracked in
+  that app.)
+- **Every build is a full rebuild.** `derived/<app>/<verb>/` is kept, but each job's source is
+  unpacked at `jobs/<id>/src`, a new path, so all Swift files recompile (830 for keysoutloud,
+  1,919 for Driver, Swift packages included). The extractor gives files the current time
+  (`source/extract.go`), so unpacking over an existing tree would mark every file changed.
+- **The live-job dedupe never runs.** `eve submit` always sends an idempotency key
+  (`cli/submit.go`), and the `(app, verb, source_sha)` match in `store.CreateJob` only runs when
+  there is none. Two agents submitting the same tree both build.
+- Fixed costs per check: Simulator create and boot ~25–30 s; keysoutloud's preparation ~20 s.
+
+Still to measure before sizing steps 3–6 (§21.4): queue wait p50/p90; busy time by verb, app and
+phase; the share of checks that fail to compile, fail unit tests and fail UI tests; how many
+queued jobs a newer submit from the same worktree would have replaced; how many shared a source
+with a live or recent job; the Mac's free memory and disk during a build and during UI tests.
+
+### 21.2 Goals
+
+1. An agent learns "does it compile, do the unit tests pass" in minutes, not behind other
+   agents' UI test runs.
+2. A result never claims more than ran: tests run on exactly the tree that was built, and a
+   reused result says so.
+3. Agents can see what has already been built and tested, from which workspace and on which
+   tree, and choose to rely on it.
+4. No new risk to the host: no more memory pressure or UI test flakiness than today, and disk use
+   stays bounded.
+5. Old clients keep working, and never read a build-only result as "tested".
+
+### 21.3 Design, in the order it would be built
+
+**Step 1: test groups (built).** `check.groups` in eve.yml names groups of tests; each is a test
+plan and/or `only`/`skip` identifiers (`-testPlan`, `-only-testing:`, `-skip-testing:`). The
+`default` group is required and always runs; `eve submit check --tests ui` (or `all`) adds named
+groups. Groups run in order (default first) as separate `xcodebuild test` runs on the same
+Simulator and DerivedData, so later ones build incrementally, and stop after the first that
+fails; the result's `tests.groups` and `tests.notRun` say what ran. An app puts its unit tests in
+`default` and its UI tests in a named group, so the usual check is build + unit tests
+(keysoutloud: ~150 s instead of ~1,950 s). Without groups, behaviour is today's. This is the
+largest single cut to both the queue and the run.
+
+**Step 2: workspace identity, supersede, and the dedupe fix (built).**
+
+- *Identity.* The client sends `source.workspace`: a random machine id kept in the client's
+  config dir (not the host name, which changes between networks), plus the repo root after
+  `filepath.EvalSymlinks`. `EVE_WORKSPACE` overrides it. The server keys workspaces on token
+  name + id, and shows a label (branch, last path element) in results and `eve jobs`. An empty
+  id (old clients) is never superseded.
+- *Supersede `check` only.* A new `check` from a workspace cancels that workspace's older `check`
+  of the same app that is still queued (and, after step 3, one waiting for or running its test
+  phase), with `supersededBy: <new id>`; the cancel is guarded so a job that started meanwhile is
+  left alone. `eve wait` on it ends 130 with the pointer. Never `exec`
+  (a different command is not a newer version), never `testflight` or `device`, never another
+  workspace's job, never a job another workspace has joined. `--no-supersede` for deliberate
+  side-by-side runs.
+- *Dedupe.* A check whose fingerprint (app, uploaded tree, test groups) matches a live check from
+  another workspace joins it instead of queueing a second run, as §5.4 promises; the joined job
+  is marked shared and gets a "joined by …" event. An identical resubmit from the *same*
+  workspace is a deliberate rerun and is not joined. Reuse is on by default; eve.yml
+  `check.reuse: false` turns it off for a repo, and `--reuse` / `--no-reuse` override both. A live
+  job runs on the same server moments later, so the fingerprint needs no Xcode or runtime yet;
+  step 5's finished-run reuse adds them.
+
+**Step 3: one job, two phases (`building → built → testing`), on the existing single worker.**
+
+- The build phase runs `xcodebuild build-for-testing` for the Simulator with `ARCHS=arm64`
+  (a generic destination builds every architecture), after deleting old `*.xctestrun` files from
+  DerivedData. It requires exactly one `.xctestrun` (one test plan), then APFS-clones
+  `Build/Products/` into `jobs/<id>/products/` (0700), because the next build overwrites
+  DerivedData. `.xctestrun` paths use `__TESTROOT__`, so the copy runs in place of the original.
+- The job then parks in a new non-terminal state `built`. The worker takes `queued` jobs before
+  `built` ones, so builds go first; a running test phase still holds the worker until it ends.
+- The test phase runs `xcodebuild test-without-building -xctestrun …` on a fresh Simulator, with
+  its own `-derivedDataPath` and the app's secret values loaded for log redaction. Simulator
+  lifecycle, results and failure classes are today's §6.5.
+- `jobs/<id>/src` is kept until the test phase ends, because `#filePath` fixtures, snapshot
+  reference images and `$(SRCROOT)` in scheme environment variables point into it. Products are
+  deleted when the job ends, not after 24 h.
+- Products are stamped with the Xcode build; a test phase after an Xcode switch fails with a
+  clear class rather than a confusing load error. Scheme Test pre/post-actions do not run with
+  `-xctestrun`; an app that has them is refused with that reason.
+- Recovery sends `testing` back to `built`, not to a rebuild. One job id means idempotency, the
+  ledger, `eve pending`, `eve cancel`, webhooks, retention and old clients are unchanged: an old
+  client keeps waiting until the job is terminal.
+- `eve submit check --wait` still waits for the end. `--wait=build` returns when the job reaches
+  `built` with exit 0 and outcome `built` (non-terminal); the ledger entry stays uncollected so
+  `eve pending` reports the test outcome later. Needs an API level bump.
+- Spike before building: run the split on both apps on the build Mac, compare `tests.total` and
+  outcomes with `xcodebuild test`, and read the generated `.xctestrun` for absolute paths into
+  DerivedData or `src` and for secret values.
+
+**Step 4: a concurrent test lane (only after measuring).** A second goroutine takes `built` jobs
+while the first takes `queued` ones, so a build no longer waits for a test phase. Before enabling
+it: run keysoutloud's UI tests beside a looping Driver build and compare duration and flakiness
+with an idle Mac, and watch memory (this Mac has run out of memory during a Simulator's first
+boot). Requirements if it goes ahead:
+
+- `exec` takes both lanes (repo scripts drive Simulators and may use `booted`, `shutdown all`
+  or `erase`) unless an app opts it into one.
+- `device`'s wait for a locked phone (up to 10 min on the worker today) parks off the lane, like
+  `processing`, so it can't stall builds.
+- Locks are taken in a fixed order (build, then test); `eve run` takes only the lanes its verb
+  needs; `Recover` takes both. The Simulator sweep runs on the test lane and its invariant
+  ("nothing is using an eve Simulator while the sweep holds the lock") is restated for lanes;
+  `lastSweep` and `lastPrune` move to one coordinator goroutine.
+- Build compile parallelism is capped while a test phase runs if the measurement calls for it.
+- One test lane only: a second UI-testing Simulator beside a build is not worth the memory risk,
+  and with step 1 there should be little queue left.
+
+**Step 5: reuse and information for agents.**
+
+- *Fingerprint.* Tree hash + Xcode build + Simulator runtime + a digest of the server's config
+  and secret values for the app + eve version + test plan. The source sha alone leaves out
+  inputs that change results.
+- *Exact reuse.* A `check` whose fingerprint matches a whole check (build and tests) that
+  succeeded in the last 24 h ends straight away with `reused: <job id>`, and the result says the
+  tests were not rerun. The same setting and flags as step 2 decide (on by default);
+  same-workspace resubmits are reruns.
+- *Recent runs from other workspaces: cut* (§21.6, decision 2). Only an exact fingerprint
+  match is ever reused.
+
+**Step 6: incremental builds (last, after a spike).** First prove that a second build of an
+unchanged tree at a fixed path compiles nothing, with `secrets.xcconfig` and `TMPDIR` moved to
+stable paths and XcodeGen output rewritten only on change. Try Xcode's compilation caching first
+(verify the setting names on Xcode 27). If slots are still needed: start with one per app; extract
+into an empty staging directory, then sync into the slot by content hash with `Lstat` (no
+following symlinks), deleting everything not in the manifest including generated output, which
+`pre` and XcodeGen recreate; share `-clonedSourcePackagesDirPath`; never rewrite a slot while a job
+built from it is waiting for or running its test phase; on a build failure, wipe the slot's
+DerivedData and rebuild once before reporting.
+
+### 21.4 Before building
+
+1. Gather the missing numbers in §21.1 from `eve.db` and the logs.
+2. Spike step 3's split on both apps on the build Mac.
+3. Grep both apps' tests and schemes for `#filePath`, snapshot tests and `$(SRCROOT)` in test
+   environment variables, and the `exec` scripts for `booted`, `shutdown all` and `erase`.
+
+### 21.5 Order of work
+
+Steps 1 and 2 are done. Next: step 3 behind the spike. Steps 4–6 only if the numbers after steps
+1–3 still call for them.
+
+### 21.6 Decisions (user, 2026-11-28)
+
+1. **Check scope.** Each repo's eve.yml defines its test groups; `default` always runs, and named
+   groups run on demand per submit.
+2. **Recent runs from other workspaces: cut** (Fable's view), so agents never cite another tree's
+   pass. Only exact fingerprint matches are reused.
+3. **Reuse is on by default.** eve.yml sets a repo's default (`check.reuse`), and `--reuse` /
+   `--no-reuse` override it per submit.
+
+### 21.7 Review log
+
+**v1 → v2 (reviews by Gemini 4 Neon and Fable 5.2, 2026-11-28).** Both: two job ids per check
+would make `eve wait`, `eve pending`, webhooks, cancel, retention and old clients treat a
+finished build as a passed check, so v2 uses one job with a parked `built` state. Both: reuse
+keyed on the source sha alone could report a pass for a different Xcode, runtime or config, and
+a build-only success; v2 uses a full fingerprint, whole-check success, a 24 h cap and
+`--no-reuse`. Both: the live-job dedupe never runs; v2 fixes it. Both: test selection is the
+simplest large win and comes first. Both: a build beside UI tests is unmeasured on a Mac that has
+already run out of memory; v2 runs the phases on one worker first and gates the concurrent lane
+on a measurement, with `exec` exclusive and the phone wait parked. Both: the incremental slot
+sync has traps (generated files, per-job paths, `#filePath`, reading a slot under a running test);
+v2 defers it behind a spike and starts with one slot. Neon: `recent` with 60 paths breaks the
+result cap and goes stale; v2 computes it at create time with five paths. Neon: use a random
+machine id, not the host name. Fable: `ARCHS=arm64`, one `.xctestrun`, Test pre/post-actions,
+APFS clone, products deleted at job end, keep `src` until tests end; supersede `check` only,
+including its test phase. Fable corrected v1's mtime claim (the extractor sets the current
+time) and its "the queue is the largest wait" (wait and run are about equal; the wait is other
+jobs' UI tests). Not taken: Neon's aging of priorities (Fable: fixed verb priority is enough).

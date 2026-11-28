@@ -40,7 +40,11 @@ build, also check:
 
 ## 2. The server entry
 
-Add the app under `apps` in `server.yml` (or `services.eve.settings.apps` with Nix), then restart
+If `server.yml` sets `otherApps.allow` and the app's bundle id follows its `bundleId` pattern
+(e.g. `com.example.{app}`), skip this step: the server builds any app name with those settings.
+List an app only when it needs its own settings, such as secrets.
+
+Otherwise add the app under `apps` in `server.yml` (or `services.eve.settings.apps` with Nix), then restart
 the server: `launchctl kickstart -k gui/$(id -u)/ai.selfdeprecated.eve`, or switch your Nix
 configuration. A running job is picked up again after the restart.
 

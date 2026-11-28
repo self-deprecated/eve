@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -50,19 +51,80 @@ func TestIdempotencyExplicitKey(t *testing.T) {
 	}
 }
 
-func TestImplicitDedupOnlyAgainstLiveJobs(t *testing.T) {
-	s, ctx := open(t), context.Background()
-	a, _, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
-	b, existing, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
-	if !existing || b.ID != a.ID {
-		t.Fatal("live duplicate not deduplicated")
+func checkJob(workspace, fingerprint string) Job {
+	return Job{
+		App: "driver", Verb: api.VerbCheck, SourceSHA: "abc", IdempotencyKey: NewKey(), Workspace: workspace, Fingerprint: fingerprint,
+		Request: api.JobRequest{App: "driver", Verb: api.VerbCheck, Source: api.JobSource{WorkspaceLabel: workspace}},
 	}
-	if _, _, err := s.Transition(ctx, a.ID, Transition{To: api.StateNeedsHuman}); err != nil {
+}
+
+func TestChecksJoinALiveJobFromAnotherWorkspace(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	a, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp"))
+	b, existing, err := s.CreateJob(ctx, checkJob("laptop/two", "fp"))
+	if err != nil || !existing || !b.Joined || b.ID != a.ID {
+		t.Fatalf("another workspace's identical check must join: %v %v %+v", err, existing, b)
+	}
+	if got, _ := s.Get(ctx, a.ID); !got.Shared || got.Joined {
+		t.Fatalf("the joined job must be marked shared (and Joined is never stored): %+v", got)
+	}
+	evs, _ := s.Events(ctx, a.ID, 0)
+	if last := evs[len(evs)-1]; last.Kind != api.EventMessage || last.Message != "joined by laptop/two" {
+		t.Fatalf("the join is recorded on the job: %+v", last)
+	}
+	if c, existing, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp")); existing || c.ID == a.ID {
+		t.Fatal("the same workspace resubmitting the same tree means to run it again")
+	}
+	if c, existing, _ := s.CreateJob(ctx, checkJob("laptop/two", "")); existing || c.ID == a.ID {
+		t.Fatal("no fingerprint (--no-reuse) never joins")
+	}
+	if c, existing, _ := s.CreateJob(ctx, checkJob("laptop/three", "other")); existing || c.ID == a.ID {
+		t.Fatal("a different fingerprint never joins")
+	}
+}
+
+func TestChecksNeverJoinAFinishedJob(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	a, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp"))
+	if _, _, err := s.Transition(ctx, a.ID, Transition{To: api.StateSucceeded}); err != nil {
 		t.Fatal(err)
 	}
-	c, existing, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
-	if existing || c.ID == a.ID {
+	if c, existing, _ := s.CreateJob(ctx, checkJob("laptop/two", "fp")); existing || c.ID == a.ID {
 		t.Fatal("a resubmit after a terminal job must start a new job")
+	}
+}
+
+func TestSupersedableIsQueuedUnsharedChecksOfTheWorkspace(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	old, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp1"))
+	started, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp2"))
+	_, _, _ = s.Transition(ctx, started.ID, Transition{To: api.StatePreparing})
+	shared, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp3"))
+	_, _, _ = s.CreateJob(ctx, checkJob("laptop/two", "fp3")) // joins, marking it shared
+	other, _, _ := s.CreateJob(ctx, checkJob("laptop/two", "fp4"))
+	tf := newJob("driver", "abc", "")
+	tf.Workspace = "laptop/one"
+	_, _, _ = s.CreateJob(ctx, tf)
+	newer, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp5"))
+
+	got, err := s.Supersedable(ctx, "driver", "laptop/one", newer.ID)
+	if err != nil || len(got) != 1 || got[0].ID != old.ID {
+		t.Fatalf("want only %s, got %+v %v (other %s, shared %s)", old.ID, got, err, other.ID, shared.ID)
+	}
+	if got, _ := s.Supersedable(ctx, "driver", "", newer.ID); len(got) != 0 {
+		t.Fatal("clients without a workspace never supersede")
+	}
+}
+
+func TestTransitionFromGuard(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	j, _, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
+	_, _, _ = s.Transition(ctx, j.ID, Transition{To: api.StatePreparing})
+	if _, _, err := s.Transition(ctx, j.ID, Transition{From: api.StateQueued, To: api.StateCancelled}); !errors.Is(err, ErrStateChanged) {
+		t.Fatal("a guarded transition must not apply in another state:", err)
+	}
+	if got, _ := s.Get(ctx, j.ID); got.State != api.StatePreparing {
+		t.Fatal(got.State)
 	}
 }
 

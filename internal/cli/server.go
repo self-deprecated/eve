@@ -133,6 +133,12 @@ func runCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 			if err != nil {
 				return &ExitError{Code: api.ExitUsage, Err: err}
 			}
+			if len(f.tests) > 0 && verb != api.VerbCheck {
+				return &ExitError{Code: api.ExitUsage, Err: errors.New("--tests is for check")}
+			}
+			if _, err := repo.Check.TestGroupNames(f.tests); err != nil {
+				return &ExitError{Code: api.ExitUsage, Err: err}
+			}
 			log := slog.New(slog.NewTextHandler(env.Err, &slog.HandlerOptions{Level: slog.LevelWarn}))
 			sys, err := Assemble(cmd.Context(), cfg, env.Version, log)
 			if err != nil {
@@ -153,7 +159,7 @@ func runCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 					App: pick(f.app, repo.App), Verb: verb, Source: api.JobSource{Path: root},
 					Options: api.JobOptions{
 						BuildNumber: f.buildNumber, Notes: f.notes, Device: f.device, Release: f.release,
-						ExpectSizeChange: f.expectSize, Command: command,
+						ExpectSizeChange: f.expectSize, Command: command, Tests: f.tests,
 					},
 				},
 			})
@@ -192,6 +198,7 @@ func runCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 	cmd.Flags().StringVar(&f.device, "device", "", "phone for device: name or UDID")
 	cmd.Flags().BoolVar(&f.release, "release", false, "Release configuration for device")
 	cmd.Flags().StringVar(&f.expectSize, "expect-size-change", "", "pre-approve bundle growth, with a reason")
+	cmd.Flags().StringSliceVar(&f.tests, "tests", nil, "check: eve.yml test groups to run besides \"default\" (all = every group)")
 	return cmd
 }
 

@@ -387,3 +387,103 @@ func TestBridgeEndpoints(t *testing.T) {
 		t.Errorf("off: %d %s", resp.StatusCode, body)
 	}
 }
+
+func TestChecksSupersedeAndJoinByWorkspace(t *testing.T) {
+	f := newFixture(t, nil)
+	f.q.Pipelines[api.VerbCheck] = pipe{func(jc *queue.JobCtx) error { return nil }}
+	submit := func(tok, workspace string, opts api.JobOptions) api.JobCreated {
+		t.Helper()
+		resp, body := f.do(t, "POST", "/v1/jobs", tok, api.JobRequest{
+			App: "driver", Verb: api.VerbCheck, IdempotencyKey: store.NewKey(), Options: opts,
+			Source: api.JobSource{SHA256: f.sha, Workspace: workspace, WorkspaceLabel: workspace},
+		})
+		if resp.StatusCode/100 != 2 {
+			t.Fatalf("%d %s", resp.StatusCode, body)
+		}
+		var c api.JobCreated
+		_ = json.Unmarshal(body, &c)
+		return c
+	}
+	ctx := context.Background()
+
+	a := submit(f.tok, "one", api.JobOptions{})
+	b := submit(f.tok, "one", api.JobOptions{})
+	if b.Existing || len(b.Superseded) != 1 || b.Superseded[0] != a.ID {
+		t.Fatalf("a newer check from the same workspace replaces its queued one: %+v", b)
+	}
+	old, _ := f.st.Get(ctx, a.ID)
+	if old.State != api.StateCancelled || old.Result.SupersededBy != b.ID {
+		t.Fatalf("superseded job: %s %+v", old.State, old.Result)
+	}
+
+	joined := submit(f.tok, "two", api.JobOptions{})
+	if !joined.Existing || !joined.Joined || joined.ID != b.ID || len(joined.Superseded) != 0 {
+		t.Fatalf("another workspace's identical check joins: %+v", joined)
+	}
+	if c := submit(f.owner, "one", api.JobOptions{}); !c.Joined || c.ID != b.ID {
+		t.Fatalf("workspaces are per token: the owner's \"one\" is another checkout, so it joins: %+v", c)
+	}
+	c := submit(f.tok, "one", api.JobOptions{})
+	if len(c.Superseded) != 0 {
+		t.Fatalf("a job another workspace joined is never superseded: %+v", c)
+	}
+	if d := submit(f.tok, "three", api.JobOptions{Tests: []string{"ui"}}); d.Joined {
+		t.Fatalf("other test groups are another check: %+v", d)
+	}
+	if e := submit(f.tok, "four", api.JobOptions{NoReuse: true}); e.Joined {
+		t.Fatalf("--no-reuse never joins: %+v", e)
+	}
+	g := submit(f.tok, "one", api.JobOptions{NoSupersede: true})
+	if len(g.Superseded) != 0 {
+		t.Fatalf("--no-supersede keeps the older ones: %+v", g)
+	}
+	if kept, _ := f.st.Get(ctx, c.ID); kept.State != api.StateQueued {
+		t.Fatalf("--no-supersede cancelled %s", c.ID)
+	}
+
+	// Checkout "five" has a queued check, then moves to the tree "two" is already checking.
+	five := submit(f.tok, "five", api.JobOptions{Tests: []string{"perf"}})
+	moved := submit(f.tok, "five", api.JobOptions{})
+	if !moved.Joined || len(moved.Superseded) != 1 || moved.Superseded[0] != five.ID {
+		t.Fatalf("joining still replaces this checkout's older queued check: %+v", moved)
+	}
+	// A retry with the same idempotency key changes nothing.
+	resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: "driver", Verb: api.VerbCheck, IdempotencyKey: c.IdempotencyKey,
+		Source: api.JobSource{SHA256: f.sha, Workspace: "one"}})
+	var retry api.JobCreated
+	_ = json.Unmarshal(body, &retry)
+	if resp.StatusCode != http.StatusOK || retry.ID != c.ID || len(retry.Superseded) != 0 {
+		t.Fatalf("retry: %d %+v", resp.StatusCode, retry)
+	}
+}
+
+func TestOtherAppsBuildWithoutAServerYMLEntry(t *testing.T) {
+	f := newFixture(t, nil)
+	submit := func(app string) (int, []byte) {
+		resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: app, Verb: api.VerbTestflight, Source: api.JobSource{SHA256: f.sha}})
+		return resp.StatusCode, body
+	}
+	if code, body := submit("newapp"); code != http.StatusBadRequest || !strings.Contains(string(body), "unknown_app") {
+		t.Fatalf("unlisted apps are refused by default: %d %s", code, body)
+	}
+
+	f.s.Config.OtherApps = config.OtherApps{Allow: true, App: config.App{BundleID: "ai.example.{app}"}}
+	if code, body := submit("newapp"); code != http.StatusCreated {
+		t.Fatalf("otherApps.allow builds any app: %d %s", code, body)
+	}
+	if code, _ := submit("Not_An_App"); code != http.StatusBadRequest {
+		t.Fatal("an unlisted name must still be a valid app name")
+	}
+	if resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: "newapp", Verb: api.VerbExec, Source: api.JobSource{SHA256: f.sha},
+		Options: api.JobOptions{Command: []string{"true"}}}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("exec still needs allowExec: %d %s", resp.StatusCode, body)
+	}
+
+	_, body := f.do(t, "GET", "/v1/apps", f.tok, nil)
+	var apps []api.App
+	_ = json.Unmarshal(body, &apps)
+	last := apps[len(apps)-1]
+	if last.Name != api.OtherApps || last.BundleID != "ai.example.{app}" || len(last.Verbs) == 0 || apps[0].Name == api.OtherApps {
+		t.Fatalf("GET /v1/apps lists other apps last: %+v", apps)
+	}
+}

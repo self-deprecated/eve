@@ -3,6 +3,7 @@
 | Command | What it does |
 |---|---|
 | `eve submit <testflight\|check\|device\|exec>` | Upload the working tree and start a job. Add `--wait` to follow it, and `--events` for one line per phase |
+| `eve submit check [--tests ui,…\|all] [--reuse\|--no-reuse] [--no-supersede]` | Run eve.yml's `default` test group plus the named ones ([test groups](configuration.md)). A new check cancels this checkout's older queued checks (`supersededBy`), and joins another checkout's queued or running check of the same tree and groups instead of running it twice |
 | `eve wait <job>` | Follow a job again; the exit code is the outcome |
 | `eve pending` | Outcomes of jobs from this machine that nobody has seen |
 | `eve status <job>` · `eve logs <job> --errors` · `eve jobs` | The result document, redacted logs, recent jobs |

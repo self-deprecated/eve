@@ -47,7 +47,18 @@ outcome nobody has seen.
 `eve submit check --wait` builds for the Simulator (signed ad hoc, never uploaded). By default it
 **only builds**: tests run only when eve.yml sets `check: {test: true}`, on a fresh Simulator. A
 failing test exits 1 with `failure.class: test.failed`; `tests.failures` names the first failing
-tests and their assertions. Eve leases each fresh device through the test, then shuts it down on
+tests and their assertions. If eve.yml defines `check.groups`, a check runs only the `default`
+group; add `--tests ui` (or `--tests all`) when your change needs the slower groups, such as UI
+tests before you ship. `tests.groups` says which ran, and `tests.notRun` lists the groups skipped
+because an earlier one failed.
+
+Several agents can share one build Mac, and checks queue. Two things keep the queue short:
+- A new check **supersedes** this checkout's older checks that are still queued: they end
+  cancelled (exit 130) with `supersededBy: <newer job>`. If you were waiting on one, follow the
+  newer job with `eve wait <newer job>` instead of resubmitting. `--no-supersede` keeps them.
+- A check of the same tree and test groups that another checkout already has queued or running is
+  **joined** instead of run twice: submit prints "joined …" and you wait on that job. Its result
+  is a real run of your exact tree. `--no-reuse` (or eve.yml `check.reuse: false`) always runs. Eve leases each fresh device through the test, then shuts it down on
 success, failure or cancellation, and deletes it 12h later (server `simulators.deleteAfter`) unless
 it has been booted since. A `simulator_cleanup` result note
 means teardown was deferred; inspect `eve simulator list` on the build Mac. Do not use a pending
@@ -152,6 +163,11 @@ pre:                              # commands run in the workspace before buildin
 check:                            # for `eve submit check`
   test: true                      # also run the scheme's tests (default false: build only)
   simulator: iPhone 17 Pro        # device type (default: the newest iPhone Pro)
+  groups:                         # optional; without groups a check runs every test in the scheme
+    default: {only: [DriverTests]}    # required; runs on every check
+    ui: {only: [DriverUITests]}       # runs only with --tests ui (or --tests all)
+    # nightly: {plan: Nightly, skip: [DriverUITests/SlowTests]}
+  reuse: true                     # join another checkout's running check of the same tree (default true)
 xcode: "26"                       # fail unless the build Mac's selected Xcode is this version (26 matches 26.x)
 ```
 

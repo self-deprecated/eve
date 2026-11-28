@@ -235,11 +235,9 @@ func (s *System) pruneWorkspaces(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	keep := map[string]bool{}
-	for app := range s.Config.Apps {
-		if b, _ := s.Store.Baseline(ctx, app); b != nil {
-			keep[b.JobID] = true
-		}
+	keep, err := s.Store.BaselineJobs(ctx) // every app's, listed in server.yml or not
+	if err != nil {
+		return
 	}
 	for _, j := range jobs {
 		if !j.State.Terminal() || time.Since(j.FinishedAt) < 7*24*time.Hour {
@@ -302,7 +300,7 @@ func (s *System) measuredAgainst(ctx context.Context, j store.Job) string {
 }
 
 func (s *System) builds(ctx context.Context, app string) (any, error) {
-	a := s.Config.Apps[app]
+	a, _ := s.Config.AppFor(app)
 	appID := a.ASCAppID
 	if appID == "" {
 		found, err := s.ASC.AppByBundleID(ctx, a.BundleID)

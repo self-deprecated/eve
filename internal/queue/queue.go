@@ -354,6 +354,17 @@ func (q *Queue) Cancel(ctx context.Context, id string, force bool) (store.Job, e
 	return q.finish(ctx, id, api.StateCancelled, "cancelled", nil)
 }
 
+// Supersede cancels job id, which must still be queued, because newer replaced it: a newer check
+// from the same checkout. It returns store.ErrStateChanged if the job has started or ended.
+func (q *Queue) Supersede(ctx context.Context, id, newer string) error {
+	_, err := q.transition(ctx, id, store.Transition{
+		From: api.StateQueued, To: api.StateCancelled,
+		Message: "superseded by " + newer + ", a newer check from the same checkout",
+		Mutate:  func(j *store.Job) { j.Result.SupersededBy = newer },
+	})
+	return err
+}
+
 // Recover resolves jobs left unfinished by a previous run: kill orphaned process groups first,
 // then requeue or resume each job by phase (docs/design.md §5.5).
 func (q *Queue) Recover(ctx context.Context) error {

@@ -147,7 +147,7 @@ type workspace struct {
 // generates the project and runs pre (docs/design.md §6.1–§6.2).
 func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	j := jc.Job
-	app, ok := d.Config.Apps[j.App]
+	app, ok := d.Config.AppFor(j.App)
 	if !ok {
 		return nil, d.configErr(jc, fmt.Sprintf("app %s is no longer configured on the server", j.App))
 	}

@@ -7,6 +7,8 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -172,10 +175,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ti := tokenOf(r)
-	app, ok := s.Config.Apps[req.App]
+	app, ok := s.Config.AppFor(req.App)
 	switch {
 	case !ok:
-		writeErr(w, http.StatusBadRequest, "unknown_app", fmt.Sprintf("app %q is not configured on the server (server.yml apps)", req.App))
+		writeErr(w, http.StatusBadRequest, "unknown_app", fmt.Sprintf("app %q is not configured on the server (server.yml apps, or otherApps.allow)", req.App))
 		return
 	case !req.Verb.Valid():
 		writeErr(w, http.StatusBadRequest, "bad_verb", fmt.Sprintf("unknown verb %q", req.Verb))
@@ -210,13 +213,34 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	workspace := ""
+	if req.Source.Workspace != "" {
+		workspace = ti.Name + "/" + req.Source.Workspace
+	}
 	j, existing, err := s.Store.CreateJob(r.Context(), store.Job{
 		App: req.App, Verb: req.Verb, SourceSHA: req.Source.SHA256, IdempotencyKey: req.IdempotencyKey,
 		Request: req, TokenName: ti.Name, Requester: r.Header.Get("Tailscale-User-Login"),
+		Workspace: workspace, Fingerprint: fingerprint(req),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store", err.Error())
 		return
+	}
+	created := api.JobCreated{ID: j.ID, IdempotencyKey: j.IdempotencyKey, Existing: existing, Joined: j.Joined, State: j.State}
+	// A new check, or one that joined another checkout's job, replaces this checkout's older
+	// queued checks; a retry with the same idempotency key changes nothing.
+	if (!existing || j.Joined) && req.Verb == api.VerbCheck && !req.Options.NoSupersede {
+		older, err := s.Store.Supersedable(r.Context(), req.App, workspace, j.ID)
+		if err != nil {
+			s.Log.Error("supersede", "job", j.ID, "err", err)
+		}
+		for _, o := range older {
+			if err := s.Queue.Supersede(r.Context(), o.ID, j.ID); err == nil {
+				created.Superseded = append(created.Superseded, o.ID)
+			} else if !errors.Is(err, store.ErrStateChanged) {
+				s.Log.Error("supersede", "job", o.ID, "by", j.ID, "err", err)
+			}
+		}
 	}
 	if !existing {
 		s.Queue.Kick()
@@ -225,7 +249,21 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	if existing {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, api.JobCreated{ID: j.ID, IdempotencyKey: j.IdempotencyKey, Existing: existing, State: j.State})
+	writeJSON(w, status, created)
+}
+
+// fingerprint is what another workspace's check must match to join this one rather than run
+// again: the same app, uploaded tree and test groups (docs/design.md §21). Empty means never
+// join: other verbs, in-place path builds, and --no-reuse.
+func fingerprint(req api.JobRequest) string {
+	if req.Verb != api.VerbCheck || req.Source.SHA256 == "" || req.Options.NoReuse {
+		return ""
+	}
+	groups := slices.Clone(req.Options.Tests)
+	slices.Sort(groups)
+	groups = slices.Compact(groups)
+	sum := sha256.Sum256([]byte(strings.Join([]string{req.App, string(req.Verb), req.Source.SHA256, strings.Join(groups, ",")}, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
@@ -517,6 +555,13 @@ func (s *Server) apps(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	if o := s.Config.OtherApps; o.Allow {
+		// Any other app name: listed last, so clients find named apps first.
+		out = append(out, api.App{
+			Name: api.OtherApps, BundleID: o.BundleID, Signing: o.SigningMode(), InternalOnly: o.InternalOnly(),
+			AllowExec: o.AllowExec, Verbs: s.verbs(o.App),
+		})
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -533,7 +578,7 @@ func (s *Server) verbs(app config.App) []api.Verb {
 
 func (s *Server) knownApp(w http.ResponseWriter, r *http.Request) (string, bool) {
 	app := r.PathValue("app")
-	if _, ok := s.Config.Apps[app]; !ok {
+	if _, ok := s.Config.AppFor(app); !ok {
 		writeErr(w, http.StatusNotFound, "unknown_app", fmt.Sprintf("app %q is not configured", app))
 		return "", false
 	}

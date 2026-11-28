@@ -23,6 +23,9 @@ import (
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrStateChanged: a guarded transition found the job in another state than it expected.
+var ErrStateChanged = errors.New("job state changed")
+
 // Store wraps the database.
 type Store struct {
 	db  *sql.DB
@@ -133,6 +136,10 @@ var migrations = []string{
 	// Before settled_at existed, the successful shutdown was the last attempt.
 	`UPDATE simulators SET settled_at=last_attempt_at WHERE settled=1`,
 	`ALTER TABLE simulators ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE jobs ADD COLUMN workspace TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE jobs ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE jobs ADD COLUMN shared INTEGER NOT NULL DEFAULT 0`,
+	`CREATE INDEX jobs_fingerprint ON jobs(fingerprint, state)`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -181,10 +188,19 @@ type Job struct {
 	DeadlineAt     time.Time
 	TokenName      string
 	Requester      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	StartedAt      time.Time
-	FinishedAt     time.Time
+	// Workspace is the submitting checkout, keyed by token name ("<token>/<client id>"); empty
+	// for clients that don't send one.
+	Workspace string
+	// Fingerprint is what a check must match to join this job instead of running again (empty:
+	// never joined). Shared is set once another workspace joined it.
+	Fingerprint string
+	Shared      bool
+	// Joined is set by CreateJob when it returned another workspace's job; it is not stored.
+	Joined     bool
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	StartedAt  time.Time
+	FinishedAt time.Time
 }
 
 // NewJobID returns a sortable, unique job id.
@@ -202,8 +218,10 @@ func NewKey() string {
 }
 
 // CreateJob inserts a queued job. If the request carries an idempotency key that already exists,
-// the existing job is returned with existing=true. Without a key, a non-terminal job with the
-// same app, verb and source digest is returned instead of starting a duplicate (docs/design.md §5.4).
+// the existing job is returned with existing=true. A job with a fingerprint joins a queued or
+// running job with the same fingerprint from another workspace instead of running twice: that job
+// is returned with existing=true and Joined set, and is marked shared (docs/design.md §5.4). The
+// same workspace submitting the same tree again means to run it again, so it is never joined.
 func (s *Store) CreateJob(ctx context.Context, j Job) (Job, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -218,17 +236,29 @@ func (s *Store) CreateJob(ctx context.Context, j Job) (Job, bool, error) {
 			return Job{}, false, err
 		}
 	} else {
-		if j.SourceSHA != "" {
-			live, err := listJobs(ctx, tx, `app = ? AND verb = ? AND source_sha = ? AND state NOT IN (`+terminalList+`) ORDER BY created_at DESC LIMIT 1`,
-				j.App, string(j.Verb), j.SourceSHA)
-			if err != nil {
+		j.IdempotencyKey = NewKey()
+	}
+	if j.Fingerprint != "" {
+		live, err := listJobs(ctx, tx, `fingerprint = ? AND state NOT IN (`+terminalList+`) AND (workspace = '' OR workspace != ?)
+			ORDER BY created_at DESC LIMIT 1`, j.Fingerprint, j.Workspace)
+		if err != nil {
+			return Job{}, false, err
+		}
+		if len(live) == 1 {
+			joined := live[0]
+			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET shared = 1 WHERE id = ?`, joined.ID); err != nil {
 				return Job{}, false, err
 			}
-			if len(live) == 1 {
-				return live[0], true, nil
+			msg := "joined by another checkout"
+			if j.Request.Source.WorkspaceLabel != "" {
+				msg = "joined by " + j.Request.Source.WorkspaceLabel
 			}
+			if _, err := insertEvent(ctx, tx, joined.ID, s.now(), api.EventMessage, joined.State, msg, nil); err != nil {
+				return Job{}, false, err
+			}
+			joined.Shared, joined.Joined = true, true
+			return joined, true, tx.Commit()
 		}
-		j.IdempotencyKey = NewKey()
 	}
 
 	now := s.now()
@@ -241,9 +271,9 @@ func (s *Store) CreateJob(ctx context.Context, j Job) (Job, bool, error) {
 	req, _ := json.Marshal(j.Request)
 	res, _ := json.Marshal(j.Result)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO jobs (id, app, verb, state, phase, idempotency_key, source_sha, request, result,
-		token_name, requester, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		token_name, requester, workspace, fingerprint, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		j.ID, j.App, string(j.Verb), string(j.State), string(j.Phase), j.IdempotencyKey, j.SourceSHA, string(req), string(res),
-		j.TokenName, j.Requester, ms(now), ms(now)); err != nil {
+		j.TokenName, j.Requester, j.Workspace, j.Fingerprint, ms(now), ms(now)); err != nil {
 		return Job{}, false, err
 	}
 	if _, err := insertEvent(ctx, tx, j.ID, now, api.EventTransition, api.StateQueued, "queued", nil); err != nil {
@@ -279,6 +309,16 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Job, error) {
 	}
 	args = append(args, limit)
 	return listJobs(ctx, s.db, strings.Join(where, " AND ")+` ORDER BY created_at DESC LIMIT ?`, args...)
+}
+
+// Supersedable returns the queued, unshared checks of app from workspace other than exceptID: the
+// ones a newer check from the same checkout replaces.
+func (s *Store) Supersedable(ctx context.Context, app, workspace, exceptID string) ([]Job, error) {
+	if workspace == "" {
+		return nil, nil
+	}
+	return listJobs(ctx, s.db, `app = ? AND verb = ? AND workspace = ? AND state = ? AND shared = 0 AND id != ? ORDER BY created_at ASC`,
+		app, string(api.VerbCheck), workspace, string(api.StateQueued), exceptID)
 }
 
 // NextQueued returns the queued job to run next (highest priority, then oldest), or ErrNotFound.
@@ -331,7 +371,10 @@ type NewDelivery struct {
 
 // Transition describes a state change.
 type Transition struct {
-	To      api.State
+	To api.State
+	// From, if set, applies the change only while the job is still in that state; otherwise
+	// Transition returns ErrStateChanged and changes nothing.
+	From    api.State
 	Message string
 	Data    any
 	// Mutate may change other job fields inside the same transaction (build number, pgid, result…).
@@ -354,6 +397,9 @@ func (s *Store) Transition(ctx context.Context, id string, t Transition) (Job, a
 	}
 	if j.State.Terminal() {
 		return j, api.Event{}, fmt.Errorf("job %s is already %s", id, j.State)
+	}
+	if t.From != "" && j.State != t.From {
+		return j, api.Event{}, ErrStateChanged
 	}
 	now := s.now()
 	prev := j.State
@@ -727,7 +773,7 @@ type querier interface {
 
 const jobColumns = `id, app, verb, state, phase, idempotency_key, source_sha, request, result, build_version, build_number,
 	upload_intent, pgid, priority, phase_attempts, deadline_at, token_name, requester, created_at, updated_at, started_at, finished_at,
-	resume_from, confirmation`
+	resume_from, confirmation, workspace, fingerprint, shared`
 
 func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
 	var j Job
@@ -735,7 +781,7 @@ func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
 	var deadline, created, updated, started, finished int64
 	if err := sc.Scan(&j.ID, &j.App, &verb, &state, &phase, &j.IdempotencyKey, &j.SourceSHA, &req, &res, &j.BuildVersion,
 		&j.BuildNumber, &j.UploadIntent, &j.Pgid, &j.Priority, &j.PhaseAttempts, &deadline, &j.TokenName, &j.Requester,
-		&created, &updated, &started, &finished, &resume, &j.Confirmation); err != nil {
+		&created, &updated, &started, &finished, &resume, &j.Confirmation, &j.Workspace, &j.Fingerprint, &j.Shared); err != nil {
 		return Job{}, err
 	}
 	j.Verb, j.State, j.Phase, j.ResumeFrom = api.Verb(verb), api.State(state), api.State(phase), api.State(resume)

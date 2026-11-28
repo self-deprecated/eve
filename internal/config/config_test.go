@@ -256,3 +256,96 @@ func TestSimulatorBorrowLeaseLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoTestGroups(t *testing.T) {
+	dir := t.TempDir()
+	base := "app: driver\nproject: {xcodeproj: Driver.xcodeproj, scheme: Driver}\n"
+	writeFile(t, dir, "eve.yml", base+"check:\n  test: true\n  groups:\n    default: {only: [DriverTests]}\n    ui: {only: [DriverUITests]}\n    slow: {plan: Slow}\n")
+	r, err := LoadRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		requested []string
+		want      string
+	}{
+		{nil, "default"},
+		{[]string{"ui"}, "default ui"},
+		{[]string{"default", "slow", "ui", "slow"}, "default slow ui"},
+		{[]string{"all"}, "default slow ui"},
+		{[]string{"ui", "all"}, "default ui slow"},
+	} {
+		got, err := r.Check.TestGroupNames(c.requested)
+		if err != nil || strings.Join(got, " ") != c.want {
+			t.Errorf("%v: got %v %v, want %s", c.requested, got, err, c.want)
+		}
+	}
+	if _, err := r.Check.TestGroupNames([]string{"perf"}); err == nil || !strings.Contains(err.Error(), `no test group "perf"`) || !strings.Contains(err.Error(), "default, slow, ui") {
+		t.Errorf("unknown group: %v", err)
+	}
+	if !r.Check.ReuseOrDefault() {
+		t.Error("reuse is on by default")
+	}
+
+	none := &Repo{}
+	if got, err := none.Check.TestGroupNames(nil); err != nil || got != nil {
+		t.Errorf("no groups: %v %v", got, err)
+	}
+	if _, err := none.Check.TestGroupNames([]string{"ui"}); err == nil {
+		t.Error("asking for a group when eve.yml defines none must fail")
+	}
+
+	for yml, want := range map[string]string{
+		"check:\n  groups:\n    default: {}\n":                            "needs check.test: true",
+		"check:\n  test: true\n  groups:\n    ui: {}\n":                   `needs a "default" group`,
+		"check:\n  test: true\n  groups:\n    default: {}\n    all: {}\n": `"all" is not a usable group name`,
+		"check:\n  test: true\n  groups:\n    default: {}\n    UI: {}\n":  `"UI" is not a usable group name`,
+	} {
+		writeFile(t, dir, "eve.yml", base+yml)
+		if _, err := LoadRepo(dir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want %s", yml, err, want)
+		}
+	}
+	writeFile(t, dir, "eve.yml", base+"check: {reuse: false}\n")
+	if r, err := LoadRepo(dir); err != nil || r.Check.ReuseOrDefault() {
+		t.Errorf("check.reuse: false: %v %+v", err, r)
+	}
+}
+
+func TestOtherApps(t *testing.T) {
+	dir := t.TempDir()
+	s, err := LoadServer(writeFile(t, dir, "server.yml", "team: T\nallowExec: true\n"+
+		"apps:\n  driver: {bundleId: ai.example.driver, testflight: {group: Beta}}\n"+
+		"otherApps:\n  allow: true\n  bundleId: ai.example.{app}\n  testflight: {group: Internal}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := s.AppFor("driver"); !ok || a.BundleID != "ai.example.driver" || a.Testflight.Group != "Beta" {
+		t.Fatalf("a listed app keeps its own settings: %+v", a)
+	}
+	a, ok := s.AppFor("newapp")
+	if !ok || a.BundleID != "ai.example.newapp" || a.Testflight.Group != "Internal" || !a.AllowExec || !a.InternalOnly() {
+		t.Fatalf("an unlisted app gets otherApps' settings: %+v", a)
+	}
+	if _, ok := s.AppFor("Bad_Name"); ok {
+		t.Fatal("an unlisted name must still be a valid app name")
+	}
+
+	s.OtherApps.Allow = false
+	if _, ok := s.AppFor("newapp"); ok {
+		t.Fatal("without otherApps.allow only listed apps build")
+	}
+
+	for yml, want := range map[string]string{
+		"otherApps: {allow: true}\n":                                     "otherApps.bundleId is required",
+		"otherApps: {allow: true, bundleId: ai.example.one}\n":           "must contain {app}",
+		"otherApps: {allow: true, bundleId: \"x.{app}\", signing: no}\n": `otherApps.signing "no"`,
+	} {
+		if _, err := LoadServer(writeFile(t, dir, "server.yml", "team: T\n"+yml)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want %s", yml, err, want)
+		}
+	}
+	if _, err := LoadServer(writeFile(t, dir, "server.yml", "team: T\notherApps: {bundleId: \"x.{app}\"}\n")); err != nil {
+		t.Errorf("settings without allow are inert: %v", err)
+	}
+}

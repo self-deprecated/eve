@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Shorter check queues
+- `check.groups` in eve.yml splits a scheme's tests into groups. `default` runs on every check;
+  the others run when asked: `eve submit check --tests ui` (or `all`). A group is a test plan
+  and/or `only`/`skip` test identifiers. Groups run in order on one Simulator and stop after the
+  first that fails; `tests.groups` and `tests.notRun` say what ran.
+- Each submit names its checkout (a random machine id in `~/.config/eve/machine-id` plus the
+  repository root; `EVE_WORKSPACE` overrides it). A new check cancels the same checkout's older
+  checks that are still queued, with `supersededBy` in their result; `--no-supersede` keeps
+  them. Other checkouts' jobs are never touched.
+- A check of the same tree and test groups as another checkout's queued or running check joins
+  that job instead of running twice. The server already meant to do this (§5.4), but the CLI's
+  always-present idempotency key bypassed it. `check.reuse: false` in eve.yml, and `--reuse` /
+  `--no-reuse`, decide.
+- API level 3: this client refuses older servers. Update the build Mac first.
+
+### Apps without a server.yml entry
+- `otherApps` in server.yml: with `allow: true`, any app name builds with the settings under it,
+  and its bundle id is `bundleId` with `{app}` replaced by the name. Adding an app is then an
+  eve.yml change only. Listed apps keep their own entry. `GET /v1/apps` (and `eve apps`) adds an
+  entry named `*`, which the client uses to judge an unlisted app's verbs.
+
 ### Simulator retention
 - Delete settled test Simulators `simulators.deleteAfter` (default 12h) after their shutdown,
   in the once-a-minute sweep. Only devices still matching the recorded UDID and exact name,

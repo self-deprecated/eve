@@ -43,8 +43,13 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, XCConfig: ws.xcconfig,
 		DerivedData: filepath.Join(c.Config.DataDir, "derived", jc.Job.App, "check"),
 	}
+	groups, err := ws.repo.Check.TestGroupNames(jc.Job.Request.Options.Tests)
+	if err != nil {
+		_ = jc.Fail("check.test_groups", err.Error(), "Name groups that eve.yml's check.groups defines, or leave out --tests.", nil)
+		return errHandled
+	}
 	if ws.repo.Check.Test {
-		return swallow(c.test(jc, ws, spec))
+		return swallow(c.test(jc, ws, spec, groups))
 	}
 	if err := jc.Enter(api.StateBuilding, "building for the Simulator"); err != nil {
 		return err
@@ -60,7 +65,9 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 // Watch is never called: check jobs do not park.
 func (c *Check) Watch(*queue.JobCtx) error { return nil }
 
-func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec) error {
+// test runs the scheme's tests on one fresh Simulator: all of them, or each named group in
+// order ("default" first), stopping after the first group that fails.
+func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups []string) error {
 	if err := jc.Enter(api.StateTesting, "creating a fresh Simulator"); err != nil {
 		return err
 	}
@@ -106,22 +113,56 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec) error 
 	jc.Note("building and testing on " + sim)
 
 	spec.SimulatorID = id
-	spec.ResultBundle = filepath.Join(jc.Dir, "Tests.xcresult")
-	_ = os.RemoveAll(spec.ResultBundle)
 	logPath := jc.LogPath("test")
-	testErr := c.writeLog(ws, logPath, func(log io.Writer) error { return ws.tools.Test(jc.Ctx, spec, log) })
-	cleanup() // before publishing the result, including a cleanup note if shutdown failed
-	if errors.Is(jc.Ctx.Err(), context.Canceled) {
-		return jc.Ctx.Err()
+	runs := groups
+	if len(runs) == 0 {
+		runs = []string{""} // the scheme's tests, unselected
 	}
-
 	var tests *api.Tests
-	sum, sumErr := xcode.TestSummary{}, errors.New("no result bundle")
-	if fileExists(filepath.Join(spec.ResultBundle, "Info.plist")) {
-		sum, sumErr = ws.tools.ReadTestSummary(jc.Ctx, spec.ResultBundle)
+	var testErr, sumErr error
+	var notRun []string
+	for i, group := range runs {
+		gspec := spec
+		gspec.ResultBundle = filepath.Join(jc.Dir, "Tests.xcresult")
+		if group != "" {
+			g := ws.repo.Check.Groups[group]
+			gspec.TestPlan, gspec.OnlyTesting, gspec.SkipTesting = g.Plan, g.Only, g.Skip
+			gspec.ResultBundle = filepath.Join(jc.Dir, "Tests-"+group+".xcresult")
+			if i > 0 {
+				jc.Note("testing group " + group)
+			}
+		}
+		_ = os.RemoveAll(gspec.ResultBundle)
+		testErr = c.writeLog(ws, logPath, func(log io.Writer) error {
+			if group != "" {
+				_, _ = fmt.Fprintf(log, "\n=== eve: test group %s ===\n", group)
+			}
+			return ws.tools.Test(jc.Ctx, gspec, log)
+		})
+		if errors.Is(jc.Ctx.Err(), context.Canceled) {
+			cleanup()
+			return jc.Ctx.Err()
+		}
+		var sum xcode.TestSummary
+		sum, sumErr = xcode.TestSummary{}, errors.New("no result bundle")
+		if fileExists(filepath.Join(gspec.ResultBundle, "Info.plist")) {
+			sum, sumErr = ws.tools.ReadTestSummary(jc.Ctx, gspec.ResultBundle)
+		}
+		if sumErr == nil {
+			tests = addTests(tests, testsFrom(sum, sim))
+			if group != "" {
+				tests.Groups = append(tests.Groups, group)
+			}
+		}
+		if testErr != nil || sumErr != nil || (tests != nil && tests.Failed > 0) {
+			notRun = runs[i+1:]
+			break
+		}
 	}
-	if sumErr == nil {
-		tests = testsFrom(sum, sim)
+	cleanup() // before publishing the result, including a cleanup note if shutdown failed
+
+	if tests != nil {
+		tests.NotRun = notRun
 		if err := jc.Update(func(j *store.Job) { j.Result.Tests = tests }); err != nil {
 			return err
 		}
@@ -133,7 +174,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec) error 
 		// The tests did not compile, did not start, or crashed the runner.
 		c.failFromLog(jc, "test", api.StateTesting, logPath, testErr, ws.app)
 		return errHandled
-	case tests == nil:
+	case sumErr != nil:
 		_ = jc.Fail("test.no_results", "the tests ran but left no readable result bundle: "+sumErr.Error(),
 			"eve logs "+jc.Job.ID+" --phase test", nil)
 		return errHandled
@@ -141,6 +182,9 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec) error 
 	msg := fmt.Sprintf("%d tests passed", tests.Passed)
 	if tests.Skipped > 0 {
 		msg += fmt.Sprintf(", %d skipped", tests.Skipped)
+	}
+	if len(tests.Groups) > 0 {
+		msg += " (" + strings.Join(tests.Groups, ", ") + ")"
 	}
 	return jc.Succeed(msg, nil)
 }
@@ -190,6 +234,24 @@ func testsFrom(s xcode.TestSummary, sim string) *api.Tests {
 	return t
 }
 
+// addTests adds one group's counts and first failures to the total so far.
+func addTests(total, t *api.Tests) *api.Tests {
+	if total == nil {
+		return t
+	}
+	total.Passed += t.Passed
+	total.Failed += t.Failed
+	total.Skipped += t.Skipped
+	total.ExpectedFailures += t.ExpectedFailures
+	total.Total += t.Total
+	for _, f := range t.Failures {
+		if len(total.Failures) < maxFailures {
+			total.Failures = append(total.Failures, f)
+		}
+	}
+	return total
+}
+
 func testFailure(id string, t *api.Tests) *api.Failure {
 	f := &api.Failure{
 		Class: "test.failed", By: "rules",
@@ -234,6 +296,6 @@ func recordSource(j *store.Job) {
 	s := j.Request.Source
 	j.Result.Source = api.SourceInfo{
 		SHA256: s.SHA256, Path: s.Path, Commit: s.Commit, Branch: s.Branch, Dirty: s.Dirty,
-		Files: s.Stats.Files, Bytes: s.Stats.Bytes,
+		Workspace: s.WorkspaceLabel, Files: s.Stats.Files, Bytes: s.Stats.Bytes,
 	}
 }

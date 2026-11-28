@@ -46,6 +46,11 @@ apps:
     # device: "Sam’s iPhone"       # default phone for `eve submit device` (name or UDID)
     # sizeGuard: {…}               # overrides the defaults below, field by field
 
+# otherApps:                       # build apps that apps: doesn't list, with these settings
+#   allow: true                    # off by default: only listed apps build
+#   bundleId: "com.example.{app}"  # required; {app} is the app's name from eve.yml
+#   testflight: {group: Internal}  # any key an apps: entry takes, shared by every other app
+
 # device:
 #   default: "Sam’s iPhone"        # default phone for every app
 #   bridge:                        # `eve bridge`: reach the phone over Tailscale away from home
@@ -107,6 +112,12 @@ Notes:
   each directory exists.
 - **`allowExec`** decides whether `eve submit exec` is available. It prevents accidents, not
   attacks: any build can already run code (see the trust model in the README).
+- **`otherApps`** makes adding an app a repository change only: with `allow: true`, any app name
+  (lowercase letters, digits and dashes) builds with the settings under `otherApps`, and its
+  bundle id is `bundleId` with `{app}` replaced by the name. An app listed under `apps` keeps its
+  own entry, so list the ones that differ (secrets, an external TestFlight audience, another
+  bundle id). `eve apps` shows the shared settings as an entry named `*`. Like `allowExec`, it
+  is a convenience, not a security boundary: a token could already build anything.
 - **Webhooks.** `--notify-url` posts the result document from a durable outbox, with
   `X-Eve-Delivery` for deduplication and `X-Eve-Signature` when a secret applies, and retries for
   24 hours. `notify.human` gets one-line copies of `needs_human`, `waiting_for_device` and
@@ -135,10 +146,29 @@ pre:                               # commands run in the job's workspace before 
 check:                             # `eve submit check`
   test: true                       # also run the scheme's tests (default: build only)
   simulator: iPhone 17 Pro         # device type (default: the newest iPhone Pro)
+  groups:                          # optional: split the tests; without groups every check runs them all
+    default:                       #   required; runs on every check
+      only: [MyAppTests]           #   test identifiers: Target, Target/Class or Target/Class/method
+    ui:                            #   any other group runs only when asked: --tests ui (or all)
+      only: [MyAppUITests]
+      skip: [MyAppUITests/SlowTourTests]
+    # nightly: {plan: Nightly}     #   or name a test plan in the scheme
+  reuse: true                      # join another checkout's running check of the same tree (default true)
 device:
   configuration: Release           # what `eve submit device` builds (default Debug)
 xcode: "26"                        # refuse to build with another Xcode ("26" matches 26.x)
 ```
+
+**Test groups.** A check runs `default`, then each group named with `--tests`, as separate
+`xcodebuild test` runs on the same Simulator, and stops after the first group that fails
+(`tests.notRun` lists the rest). `plan`, `only` and `skip` map to `-testPlan`,
+`-only-testing:` and `-skip-testing:`. Put fast tests in `default` and slow UI tours in a named
+group, so the check an agent runs on every change stays short.
+
+**Reuse.** A check whose app, uploaded tree and test groups match a check still queued or running
+from another checkout joins that job instead of running again. A checkout resubmitting the same
+tree means to run it again, so it never joins its own. `reuse: false` turns joining off for the
+repo; `eve submit check --reuse` and `--no-reuse` override it per submit.
 
 Unknown keys are an error. Every submit uploads everything that isn't ignored, so before the first
 one, make sure large directories the build doesn't need (screenshots, design files, a backend)

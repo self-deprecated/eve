@@ -22,8 +22,9 @@ import (
 type submitFlags struct {
 	app, key, buildNumber, notes, device, path string
 	acceptSource, expectSize                   string
-	notifyURLs                                 []string
+	notifyURLs, tests                          []string
 	release, wait                              bool
+	reuse, noReuse, noSupersede                bool
 	follow                                     waitFlags
 }
 
@@ -39,7 +40,11 @@ func submitCmd(env *Env) *cobra.Command {
 			"phone is locked or asleep, it retries for up to 10 minutes until it's unlocked); check builds for the\n" +
 			"Simulator (and tests with check.test); exec runs a repo command on the build Mac with $EVE_ARTIFACTS\n" +
 			"set (fetch them with `eve artifacts <job>`). `eve apps` lists what the server allows for each\n" +
-			"app (exec needs allowExec); submit refuses anything else with exit 64 before uploading.",
+			"app (exec needs allowExec); submit refuses anything else with exit 64 before uploading.\n\n" +
+			"A check runs eve.yml's \"default\" test group, plus any named with --tests. A new check cancels\n" +
+			"this checkout's older checks that are still queued (--no-supersede keeps them), and joins a\n" +
+			"queued or running check of the same tree from another checkout instead of running it twice\n" +
+			"(check.reuse in eve.yml, --reuse and --no-reuse decide).",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error { return runSubmit(cmd.Context(), env, f, args) },
 	}
@@ -55,6 +60,10 @@ func submitCmd(env *Env) *cobra.Command {
 	fl.StringVar(&f.expectSize, "expect-size-change", "", "pre-approve app bundle growth for this job, with a reason")
 	fl.StringVar(&f.path, "path", "", "build this checkout in place on the build Mac instead of uploading (owner token only)")
 	fl.BoolVar(&f.wait, "wait", false, "then follow the job like `eve wait`; the exit code is the outcome")
+	fl.StringSliceVar(&f.tests, "tests", nil, "check: eve.yml test groups to run besides \"default\" (comma-separated or repeated; all = every group)")
+	fl.BoolVar(&f.reuse, "reuse", false, "check: join another checkout's queued or running check of the same tree (overrides check.reuse)")
+	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued or running")
+	fl.BoolVar(&f.noSupersede, "no-supersede", false, "check: keep this checkout's older queued checks instead of cancelling them")
 	f.follow.register(cmd)
 	return cmd
 }
@@ -97,6 +106,9 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 	if err != nil {
 		return &ExitError{Code: api.ExitUsage, Err: err}
 	}
+	if err := checkOptions(&req, repo, f); err != nil {
+		return &ExitError{Code: api.ExitUsage, Err: err}
+	}
 	req.App = pick(f.app, repo.App)
 	if err := c.CheckServer(ctx); err != nil {
 		return &ExitError{Code: api.ExitUnavailable, Err: fmt.Errorf("%w; nothing was uploaded", err)}
@@ -112,6 +124,9 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 			return err
 		}
 		req.Source = src
+	}
+	if req.Source.Workspace, req.Source.WorkspaceLabel, err = client.Workspace(root); err != nil {
+		return fmt.Errorf("identifying this checkout: %w", err)
 	}
 
 	// Known before the server answers: if the response is lost, the same key returns the same job.
@@ -131,38 +146,77 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 		}
 		verbWord := map[api.Verb]string{api.VerbTestflight: "TestFlight", api.VerbDevice: "device", api.VerbCheck: "check", api.VerbExec: "exec"}[verb]
 		state := "queued"
-		if created.Existing {
+		switch {
+		case created.Joined:
+			state = "joined another checkout's " + string(created.State) + " check of the same tree:"
+		case created.Existing:
 			state = "already submitted (" + string(created.State) + ")"
 		}
 		_, _ = fmt.Fprintf(env.Out, "%s %s %s for %s (idempotency key %s)\n", state, created.ID, verbWord, req.App, created.IdempotencyKey)
+		printSuperseded(env, created)
 		_, _ = fmt.Fprintf(env.Out, "Follow it with: eve wait %s\n", created.ID)
 		return nil
 	}
-	_, _ = fmt.Fprintf(env.Err, "eve: job %s accepted; following it\n", created.ID)
+	switch {
+	case created.Joined:
+		_, _ = fmt.Fprintf(env.Err, "eve: joined %s, another checkout's %s check of the same tree; following it\n", created.ID, created.State)
+	default:
+		_, _ = fmt.Fprintf(env.Err, "eve: job %s accepted; following it\n", created.ID)
+	}
+	printSuperseded(env, created)
 	return follow(ctx, env, c, created.ID, f.follow)
 }
 
-// checkVerb refuses, before anything is uploaded, a verb the server cannot run for app.
+// checkOptions validates and fills in the check-only switches from the flags and eve.yml.
+func checkOptions(req *api.JobRequest, repo *config.Repo, f submitFlags) error {
+	if req.Verb != api.VerbCheck {
+		if len(f.tests) > 0 || f.reuse || f.noReuse || f.noSupersede {
+			return errors.New("--tests, --reuse, --no-reuse and --no-supersede are for check")
+		}
+		return nil
+	}
+	if f.reuse && f.noReuse {
+		return errors.New("--reuse and --no-reuse contradict each other")
+	}
+	if _, err := repo.Check.TestGroupNames(f.tests); err != nil {
+		return err
+	}
+	req.Options.Tests = f.tests
+	req.Options.NoReuse = f.noReuse || (!f.reuse && !repo.Check.ReuseOrDefault())
+	req.Options.NoSupersede = f.noSupersede
+	return nil
+}
+
+func printSuperseded(env *Env, created api.JobCreated) {
+	if len(created.Superseded) > 0 {
+		_, _ = fmt.Fprintf(env.Err, "eve: cancelled this checkout's older queued check(s), now superseded: %s\n", strings.Join(created.Superseded, ", "))
+	}
+}
+
+// checkVerb refuses, before anything is uploaded, a verb the server cannot run for app. An app
+// server.yml doesn't name is judged by the server's entry for every other app, if it has one.
 func checkVerb(ctx context.Context, c *client.Client, app string, verb api.Verb) error {
 	apps, err := c.Apps(ctx)
 	if err != nil {
 		return err
 	}
-	for _, a := range apps {
-		if a.Name != app {
-			continue
-		}
-		if slices.Contains(a.Verbs, verb) {
-			return nil
-		}
-		avail := make([]string, len(a.Verbs))
-		for i, v := range a.Verbs {
-			avail[i] = string(v)
-		}
-		return &ExitError{Code: api.ExitUsage, Err: fmt.Errorf("%s is not available for %s on this server (available: %s); nothing was uploaded",
-			verb, app, strings.Join(avail, ", "))}
+	i := slices.IndexFunc(apps, func(a api.App) bool { return a.Name == app })
+	if i < 0 {
+		i = slices.IndexFunc(apps, func(a api.App) bool { return a.Name == api.OtherApps })
 	}
-	return &ExitError{Code: api.ExitUsage, Err: fmt.Errorf("app %q is not configured on the server (see eve apps)", app)}
+	if i < 0 {
+		return &ExitError{Code: api.ExitUsage, Err: fmt.Errorf("app %q is not configured on the server (see eve apps)", app)}
+	}
+	a := apps[i]
+	if slices.Contains(a.Verbs, verb) {
+		return nil
+	}
+	avail := make([]string, len(a.Verbs))
+	for i, v := range a.Verbs {
+		avail[i] = string(v)
+	}
+	return &ExitError{Code: api.ExitUsage, Err: fmt.Errorf("%s is not available for %s on this server (available: %s); nothing was uploaded",
+		verb, app, strings.Join(avail, ", "))}
 }
 
 // upload lists, size-checks, packs and uploads the tree; it returns the job's source.

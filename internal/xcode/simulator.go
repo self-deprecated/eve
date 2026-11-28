@@ -26,6 +26,10 @@ type SimSpec struct {
 	XCConfig     string
 	SimulatorID  string // test runs only
 	ResultBundle string // test runs only
+	// Test selection (test runs only): a test plan, and test identifiers to run only or skip.
+	TestPlan    string
+	OnlyTesting []string
+	SkipTesting []string
 }
 
 // SimBuildArgs returns xcodebuild's arguments for a Simulator build.
@@ -46,6 +50,15 @@ func TestArgs(s SimSpec) []string {
 		// On any failure xcodebuild otherwise sysdiagnoses the Simulator for up to ten minutes;
 		// the result bundle and the log say what failed.
 		"-collect-test-diagnostics", "never",
+	}
+	if s.TestPlan != "" {
+		args = append(args, "-testPlan", s.TestPlan)
+	}
+	for _, id := range s.OnlyTesting {
+		args = append(args, "-only-testing:"+id)
+	}
+	for _, id := range s.SkipTesting {
+		args = append(args, "-skip-testing:"+id)
 	}
 	return append(args, s.common()...)
 }

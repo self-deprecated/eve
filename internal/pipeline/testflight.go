@@ -329,7 +329,8 @@ func (t *Testflight) Watch(jc *queue.JobCtx) error {
 	_ = json.Unmarshal([]byte(jc.Job.UploadIntent), &intent)
 	appID := intent.AppID
 	if appID == "" {
-		id, err := t.appID(jc, t.Config.Apps[jc.Job.App])
+		app, _ := t.Config.AppFor(jc.Job.App)
+		id, err := t.appID(jc, app)
 		if err != nil {
 			return swallow(err)
 		}
@@ -402,7 +403,7 @@ func (t *Testflight) step(jc *queue.JobCtx, appID string, b *asc.Build) (bool, e
 }
 
 func (t *Testflight) distribute(jc *queue.JobCtx, appID string, b *asc.Build) error {
-	app := t.Config.Apps[jc.Job.App]
+	app, _ := t.Config.AppFor(jc.Job.App)
 	if err := asc.CheckAudience(b, app.InternalOnly()); err != nil {
 		return jc.FailWith(&api.Failure{
 			Class: "asc.audience", By: "rules", Summary: err.Error(),

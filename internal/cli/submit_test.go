@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/client"
+	"github.com/self-deprecated/eve/internal/config"
 )
 
 // fakeServer answers the version and apps endpoints only, recording every request.
@@ -35,9 +37,13 @@ func fakeServer(t *testing.T, apiLevel int) (*httptest.Server, *[]string) {
 }
 
 func submitIn(t *testing.T, srv *httptest.Server, verb string) error {
+	return submitApp(t, srv, "screengate", verb)
+}
+
+func submitApp(t *testing.T, srv *httptest.Server, app, verb string) error {
 	t.Helper()
 	dir := t.TempDir()
-	yml := "app: screengate\nproject: {xcodeproj: ScreenGate.xcodeproj, scheme: ScreenGate}\n"
+	yml := "app: " + app + "\nproject: {xcodeproj: ScreenGate.xcodeproj, scheme: ScreenGate}\n"
 	if err := os.WriteFile(filepath.Join(dir, "eve.yml"), []byte(yml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -72,5 +78,66 @@ func TestSubmitRefusesAnOlderServerBeforeUploading(t *testing.T) {
 	}
 	if strings.Join(*paths, ", ") != "GET /v1/version" {
 		t.Fatalf("requests %v", *paths)
+	}
+}
+
+func TestCheckOptions(t *testing.T) {
+	off := false
+	groups := config.RepoCheck{Test: true, Groups: map[string]config.TestGroup{"default": {}, "ui": {}}}
+	for _, c := range []struct {
+		name    string
+		verb    api.Verb
+		check   config.RepoCheck
+		f       submitFlags
+		want    api.JobOptions
+		wantErr string
+	}{
+		{name: "reuse is on by default", verb: api.VerbCheck, want: api.JobOptions{}},
+		{name: "eve.yml turns reuse off", verb: api.VerbCheck, check: config.RepoCheck{Reuse: &off}, want: api.JobOptions{NoReuse: true}},
+		{name: "--reuse beats eve.yml", verb: api.VerbCheck, check: config.RepoCheck{Reuse: &off}, f: submitFlags{reuse: true}, want: api.JobOptions{}},
+		{name: "--no-reuse beats the default", verb: api.VerbCheck, f: submitFlags{noReuse: true}, want: api.JobOptions{NoReuse: true}},
+		{name: "groups and supersede", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"ui"}, noSupersede: true},
+			want: api.JobOptions{Tests: []string{"ui"}, NoSupersede: true}},
+		{name: "contradiction", verb: api.VerbCheck, f: submitFlags{reuse: true, noReuse: true}, wantErr: "contradict"},
+		{name: "unknown group", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"perf"}}, wantErr: `no test group "perf"`},
+		{name: "check only", verb: api.VerbTestflight, f: submitFlags{tests: []string{"ui"}}, wantErr: "are for check"},
+	} {
+		req := api.JobRequest{Verb: c.verb}
+		err := checkOptions(&req, &config.Repo{Check: c.check}, c.f)
+		switch {
+		case c.wantErr != "":
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("%s: got %v, want %s", c.name, err, c.wantErr)
+			}
+		case err != nil || !reflect.DeepEqual(req.Options, c.want):
+			t.Errorf("%s: got %+v %v, want %+v", c.name, req.Options, err, c.want)
+		}
+	}
+}
+
+func TestSubmitJudgesAnUnlistedAppByTheOtherAppsEntry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/version":
+			_ = json.NewEncoder(w).Encode(api.VersionInfo{Version: "0.1.0", API: api.APILevel})
+		case "/v1/apps":
+			_ = json.NewEncoder(w).Encode([]api.App{
+				{Name: "screengate", Verbs: []api.Verb{api.VerbTestflight}},
+				{Name: api.OtherApps, Verbs: []api.Verb{api.VerbCheck}},
+			})
+		default:
+			http.Error(w, "unexpected", http.StatusTeapot)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	var ee *ExitError
+	if err := submitApp(t, srv, "newapp", "device"); !errors.As(err, &ee) || ee.Code != api.ExitUsage || !strings.Contains(err.Error(), "available: check") {
+		t.Fatalf("an unlisted app gets the other-apps verbs: %v", err)
+	}
+	if err := submitApp(t, srv, "screengate", "check"); !errors.As(err, &ee) || !strings.Contains(err.Error(), "available: testflight") {
+		t.Fatalf("a listed app is judged by its own entry: %v", err)
+	}
+	if err := submitApp(t, srv, "newapp", "check"); err == nil || strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "not available") {
+		t.Fatalf("an unlisted app may submit what other apps can (it then fails at upload here): %v", err)
 	}
 }

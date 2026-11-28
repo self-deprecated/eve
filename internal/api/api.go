@@ -109,7 +109,8 @@ func ExitCode(s State) int {
 // APILevel is the server behaviour this client relies on. Bump it whenever the client starts
 // depending on something a server must have; a server without it (an older one reports 0) is
 // refused before anything is uploaded, rather than misreading its answers. 2: apps list verbs.
-const APILevel = 2
+// 3: check test groups (options.tests), workspaces, supersede and joining a running check.
+const APILevel = 3
 
 // Bridge is GET, POST and DELETE /v1/bridge: the travel bridge that reaches the phone over
 // Tailscale while it is on another network (docs/design.md §6.4.1).
@@ -154,6 +155,8 @@ type Result struct {
 	Tests     *Tests      `json:"tests,omitempty"`
 	Notes     []Note      `json:"notes,omitempty"`
 	Artifacts []string    `json:"artifacts,omitempty"`
+	// SupersededBy is the newer check from the same workspace that cancelled this queued one.
+	SupersededBy string `json:"supersededBy,omitempty"`
 }
 
 // Tests summarizes a check's test run (docs/design.md §6.5): counts and the first failures, never the
@@ -166,6 +169,8 @@ type Tests struct {
 	Total            int           `json:"total"`
 	Simulator        string        `json:"simulator,omitempty"` // e.g. "iPhone 17 Pro, iOS 26.5"
 	Failures         []TestFailure `json:"failures,omitempty"`  // the first few
+	Groups           []string      `json:"groups,omitempty"`    // the eve.yml test groups that ran
+	NotRun           []string      `json:"notRun,omitempty"`    // groups skipped after an earlier group failed
 }
 
 // TestFailure is one failing test.
@@ -181,8 +186,10 @@ type SourceInfo struct {
 	Commit string `json:"commit,omitempty"`
 	Branch string `json:"branch,omitempty"`
 	Dirty  bool   `json:"dirty,omitempty"`
-	Files  int    `json:"files,omitempty"` // uploaded files (none for a path build)
-	Bytes  int64  `json:"bytes,omitempty"` // their size, uncompressed
+	// Workspace names the checkout it came from (its directory and branch), for people and agents.
+	Workspace string `json:"workspace,omitempty"`
+	Files     int    `json:"files,omitempty"` // uploaded files (none for a path build)
+	Bytes     int64  `json:"bytes,omitempty"` // their size, uncompressed
 }
 
 // BuildInfo identifies an App Store Connect build.
@@ -277,6 +284,10 @@ type App struct {
 	Verbs                   []Verb // what this server can run for the app
 }
 
+// OtherApps is the GET /v1/apps entry that stands for every app server.yml doesn't list, when
+// the server builds those too (otherApps.allow). Its bundle id has "{app}" for the app's name.
+const OtherApps = "*"
+
 // JobRequest is the body of POST /v1/jobs.
 type JobRequest struct {
 	App            string     `json:"app"`
@@ -297,6 +308,10 @@ type JobSource struct {
 	Dirty  bool        `json:"dirty,omitempty"`
 	// AcceptedSize carries --accept-source-size's reason when the client's source check tripped.
 	AcceptedSize string `json:"acceptedSize,omitempty"`
+	// Workspace identifies the checkout the client submitted from: stable for one directory on
+	// one client machine. Empty from clients before API level 3. WorkspaceLabel is for display.
+	Workspace      string `json:"workspace,omitempty"`
+	WorkspaceLabel string `json:"workspaceLabel,omitempty"`
 }
 
 // JobOptions are per-job switches.
@@ -307,6 +322,10 @@ type JobOptions struct {
 	Release          bool     `json:"release,omitempty"`
 	ExpectSizeChange string   `json:"expectSizeChange,omitempty"`
 	Command          []string `json:"command,omitempty"` // exec
+	Tests            []string `json:"tests,omitempty"`   // check: eve.yml test groups to run besides "default"
+	NoReuse          bool     `json:"noReuse,omitempty"` // check: never join a running check of the same tree
+	// NoSupersede keeps this workspace's older queued checks instead of cancelling them.
+	NoSupersede bool `json:"noSupersede,omitempty"`
 }
 
 // JobCreated is the response to POST /v1/jobs.
@@ -314,7 +333,12 @@ type JobCreated struct {
 	ID             string `json:"id"`
 	IdempotencyKey string `json:"idempotencyKey"`
 	Existing       bool   `json:"existing,omitempty"`
-	State          State  `json:"state"`
+	// Joined: Existing because another workspace's check of the same tree was already queued
+	// or running, rather than because of the idempotency key.
+	Joined bool  `json:"joined,omitempty"`
+	State  State `json:"state"`
+	// Superseded lists this workspace's older queued checks that the new one cancelled.
+	Superseded []string `json:"superseded,omitempty"`
 }
 
 // Event is one entry of a job's history, also streamed over SSE.

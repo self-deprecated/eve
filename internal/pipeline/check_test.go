@@ -21,7 +21,9 @@ const simUDID = "0825B3D6-A17B-49A1-AC3C-0DADB895B9F8"
 // simctlSim answers like simctl, xcodebuild test and xcresulttool.
 type simctlSim struct {
 	mu              sync.Mutex
-	summary         string // xcresulttool's JSON; "" = the test run wrote no result bundle
+	summary         string   // xcresulttool's JSON; "" = the test run wrote no result bundle
+	summaries       []string // per xcodebuild test call, in order, instead of summary
+	testArgs        [][]string
 	testExit        int
 	testLog         string
 	orphans         []string
@@ -96,6 +98,10 @@ func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 		if s.onTest != nil {
 			s.onTest()
 		}
+		s.testArgs = append(s.testArgs, a)
+		if len(s.summaries) > 0 {
+			s.summary, s.summaries = s.summaries[0], s.summaries[1:]
+		}
 		if s.summary != "" {
 			for i, x := range a {
 				if x == "-resultBundlePath" {
@@ -112,6 +118,10 @@ func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 }
 
 func newCheckHarness(t *testing.T, eveYML string, sim *simctlSim) (*queue.Queue, *store.Store, *run.Fake, store.Job) {
+	return newCheckHarnessWith(t, eveYML, sim, api.JobOptions{})
+}
+
+func newCheckHarnessWith(t *testing.T, eveYML string, sim *simctlSim, opts api.JobOptions, configure ...func(*config.Server)) (*queue.Queue, *store.Store, *run.Fake, store.Job) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "eve.db"))
@@ -123,11 +133,14 @@ func newCheckHarness(t *testing.T, eveYML string, sim *simctlSim) (*queue.Queue,
 	_ = os.MkdirAll(filepath.Join(repo, "Lineage.xcodeproj"), 0o755)
 	_ = os.WriteFile(filepath.Join(repo, "eve.yml"), []byte(eveYML), 0o644)
 	cfg := &config.Server{DataDir: dir, Apps: map[string]config.App{"lineage": {BundleID: "ai.selfdeprecated.lineage"}}}
+	for _, c := range configure {
+		c(cfg)
+	}
 	f := &run.Fake{Handler: sim.handle}
 	d := &Deps{Config: cfg, Store: st, Runner: f, Sources: fakeSources{}, Classifier: fakeClassifier{}}
 	q := queue.New(st, dir, map[api.Verb]queue.Pipeline{api.VerbCheck: NewCheck(d)}, nil, nil)
 	j, _, err := st.CreateJob(context.Background(), store.Job{App: "lineage", Verb: api.VerbCheck, Request: api.JobRequest{
-		App: "lineage", Verb: api.VerbCheck, Source: api.JobSource{Path: repo, Commit: "abc1234"},
+		App: "lineage", Verb: api.VerbCheck, Source: api.JobSource{Path: repo, Commit: "abc1234", WorkspaceLabel: "lineage"}, Options: opts,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -372,5 +385,82 @@ pre:
 	}
 	if !strings.Contains(build.String(), "-workspace ApproveAL.xcworkspace -scheme ApproveAL") || !strings.HasSuffix(build.Dir, filepath.Join("apps", "mobile", "ios")) {
 		t.Fatalf("not a workspace build in the project dir: %s in %s", build.String(), build.Dir)
+	}
+}
+
+const groupsYML = lineageYML + "check:\n  test: true\n  groups:\n    default: {only: [LineageTests]}\n    ui: {plan: UI, skip: [LineageUITests/Slow]}\n    perf: {only: [LineagePerfTests]}\n"
+
+func TestCheckRunsTheDefaultGroupThenTheRequestedOnes(t *testing.T) {
+	sim := &simctlSim{summaries: []string{
+		`{"result":"Passed","totalTestCount":40,"passedTests":40}`,
+		`{"result":"Passed","totalTestCount":5,"passedTests":4,"skippedTests":1}`,
+	}}
+	q, st, _, j := newCheckHarnessWith(t, groupsYML, sim, api.JobOptions{Tests: []string{"ui"}})
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	if got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	tests := got.Result.Tests
+	if tests.Passed != 44 || tests.Skipped != 1 || tests.Total != 45 || !slices.Equal(tests.Groups, []string{"default", "ui"}) || tests.NotRun != nil {
+		t.Fatalf("tests: %+v", tests)
+	}
+	if got.Result.Source.Workspace != "lineage" {
+		t.Fatalf("source: %+v", got.Result.Source)
+	}
+	if len(sim.testArgs) != 2 || len(sim.created) != 1 {
+		t.Fatalf("two groups on one Simulator: %d runs, %v", len(sim.testArgs), sim.created)
+	}
+	first, second := strings.Join(sim.testArgs[0], " "), strings.Join(sim.testArgs[1], " ")
+	if !strings.Contains(first, "-only-testing:LineageTests") || strings.Contains(first, "-testPlan") || !strings.Contains(first, "Tests-default.xcresult") {
+		t.Fatalf("default group: %s", first)
+	}
+	if !strings.Contains(second, "-testPlan UI") || !strings.Contains(second, "-skip-testing:LineageUITests/Slow") || !strings.Contains(second, "Tests-ui.xcresult") {
+		t.Fatalf("ui group: %s", second)
+	}
+	log, _ := os.ReadFile(filepath.Join(q.DataDir, "jobs", j.ID, "logs", "test.log"))
+	if !strings.Contains(string(log), "=== eve: test group ui ===") {
+		t.Fatalf("the log marks each group: %q", log)
+	}
+}
+
+func TestCheckStopsAfterTheFirstFailingGroup(t *testing.T) {
+	sim := &simctlSim{testExit: 65, summaries: []string{
+		`{"result":"Failed","totalTestCount":2,"passedTests":1,"failedTests":1,"testFailures":[{"testName":"testSum()","targetName":"LineageTests","failureText":"1 != 2"}]}`,
+	}}
+	q, st, _, j := newCheckHarnessWith(t, groupsYML, sim, api.JobOptions{Tests: []string{"all"}})
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	tests := got.Result.Tests
+	if got.State != api.StateFailed || got.Result.Failure.Class != "test.failed" || tests == nil ||
+		!slices.Equal(tests.Groups, []string{"default"}) || !slices.Equal(tests.NotRun, []string{"perf", "ui"}) {
+		t.Fatalf("%s %+v %+v", got.State, got.Result.Failure, tests)
+	}
+	if len(sim.testArgs) != 1 || !slices.Contains(sim.shutdown, simUDID) {
+		t.Fatalf("later groups must not run: %d runs, shutdown %v", len(sim.testArgs), sim.shutdown)
+	}
+}
+
+func TestCheckRefusesAnUnknownTestGroup(t *testing.T) {
+	sim := &simctlSim{}
+	q, st, _, j := newCheckHarnessWith(t, groupsYML, sim, api.JobOptions{Tests: []string{"nightly"}})
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	if f := got.Result.Failure; got.State != api.StateFailed || f == nil || f.Class != "check.test_groups" || !strings.Contains(f.Summary, `"nightly"`) {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if len(sim.created) != 0 {
+		t.Fatal("nothing may run for an unknown group")
+	}
+}
+
+func TestCheckBuildsAnAppServerYMLDoesNotList(t *testing.T) {
+	unlisted := func(cfg *config.Server) {
+		cfg.Apps, cfg.OtherApps = nil, config.OtherApps{Allow: true, App: config.App{BundleID: "ai.selfdeprecated.{app}"}}
+	}
+	q, st, _, j := newCheckHarnessWith(t, lineageYML, &simctlSim{}, api.JobOptions{}, unlisted)
+	q.Exec(context.Background(), j)
+	if got, _ := st.Get(context.Background(), j.ID); got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
 	}
 }

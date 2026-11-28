@@ -81,6 +81,9 @@ func rewindSimulatorSchema(t *testing.T, st *Store, column string, setup ...stri
 	for _, c := range added[from:] {
 		stmts = append(stmts, "ALTER TABLE simulators DROP COLUMN "+c)
 	}
+	// Undo the migrations after the simulators ones, which the rewind replays.
+	stmts = append(stmts, "DROP INDEX jobs_fingerprint", "ALTER TABLE jobs DROP COLUMN workspace",
+		"ALTER TABLE jobs DROP COLUMN fingerprint", "ALTER TABLE jobs DROP COLUMN shared")
 	stmts = append(stmts, fmt.Sprintf("UPDATE schema_version SET v=%d", at))
 	for _, stmt := range stmts {
 		if _, err := st.db.ExecContext(ctx, stmt); err != nil {
