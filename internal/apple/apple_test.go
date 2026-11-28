@@ -457,6 +457,8 @@ func (k *keyFake) handle(cmd run.Cmd) (string, int, error) {
 		return k.projects, 0, nil
 	case strings.HasPrefix(args, "projects create"):
 		return "", 0, nil
+	case strings.HasPrefix(args, "configs create"):
+		return "", 0, nil
 	case strings.HasPrefix(args, "configs --project"):
 		return `[{"name":"dev"},{"name":"stg"},{"name":"prd"}]`, 0, nil
 	case strings.HasPrefix(args, "secrets set"):
@@ -608,5 +610,34 @@ func TestCreateKeyChecksDopplerBeforeCreatingAKey(t *testing.T) {
 	}
 	if _, err := c3.CreateKey(context.Background(), "", KeySpec{Name: "Push", Env: "all", Scope: "team", Doppler: []string{"intentpal"}}); err == nil || len(f3.Calls) != 0 {
 		t.Fatal(err, f3.Commands())
+	}
+}
+
+func TestCreateKeyCreatesMissingBranchConfig(t *testing.T) {
+	c, f := newClient(t, nil)
+	k := &keyFake{c: c, projects: `[{"name":"apps"}]`}
+	f.Handler = k.handle
+	signIn(t, c)
+	res, err := c.CreateKey(context.Background(), "", KeySpec{
+		Name: "My App Push", Env: "production", Scope: "team", Doppler: []string{"apps/prd_my-app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"/bin/doppler projects --json",
+		"/bin/doppler configs --project apps --json",
+		"/bin/doppler configs create prd_my-app --project apps --environment prd --silent",
+		"/bin/fastlane apns_key",
+		"/bin/doppler secrets set APNS_KEY_P8 --project apps --config prd_my-app --no-interactive --silent --visibility restricted",
+		"/bin/doppler secrets set APNS_KEY_ID --project apps --config prd_my-app --no-interactive --silent",
+		"/bin/doppler secrets set APPLE_TEAM_ID --project apps --config prd_my-app --no-interactive --silent",
+	}
+	if got := f.Commands(); !slices.Equal(got, want) {
+		t.Fatalf("got\n%s", strings.Join(got, "\n"))
+	}
+	if !slices.Equal(res.Stored, []string{"apps/prd_my-app"}) || len(res.CreatedProjects) != 0 ||
+		!slices.Equal(res.CreatedConfigs, []string{"apps/prd_my-app"}) {
+		t.Fatalf("%+v", res)
 	}
 }

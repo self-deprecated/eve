@@ -131,15 +131,17 @@ type KeyResult struct {
 	Stored []string `json:"stored"`
 	// CreatedProjects are Doppler projects that didn't exist.
 	CreatedProjects []string `json:"createdProjects,omitempty"`
+	// CreatedConfigs are Doppler branch configs that didn't exist.
+	CreatedConfigs []string `json:"createdConfigs,omitempty"`
 	// RescuePath is the only copy of the key when storing it failed.
 	RescuePath string `json:"rescuePath,omitempty"`
 }
 
 // CreateKey creates an APNs key and stores APNS_KEY_P8 (restricted), APNS_KEY_ID and APPLE_TEAM_ID
 // in each Doppler config with the Doppler CLI's own login. Doppler is checked (and missing
-// projects created) first, so a key is only created when it can be stored. Apple serves the .p8
-// exactly once: it waits in a 0600 file under RescueDir until every config has it, and stays there
-// (named in the error) if storing fails.
+// projects or branch configs created) first, so a key is only created when it can be stored. Apple
+// serves the .p8 exactly once: it waits in a 0600 file under RescueDir until every config has it,
+// and stays there (named in the error) if storing fails.
 func (c *Client) CreateKey(ctx context.Context, team string, s KeySpec) (KeyResult, error) {
 	res := KeyResult{Name: strings.TrimSpace(s.Name), Env: s.Env, Scope: s.Scope, Topics: s.Topics, Stored: []string{}}
 	if err := s.Validate(); err != nil {
@@ -153,8 +155,9 @@ func (c *Client) CreateKey(ctx context.Context, team string, s KeySpec) (KeyResu
 	if err != nil {
 		return res, err
 	}
-	doppler, created, err := c.prepareDoppler(ctx, targets)
-	res.CreatedProjects = created
+	doppler, createdProjects, createdConfigs, err := c.prepareDoppler(ctx, targets)
+	res.CreatedProjects = createdProjects
+	res.CreatedConfigs = createdConfigs
 	if err != nil {
 		return res, err
 	}
@@ -194,39 +197,39 @@ func (c *Client) CreateKey(ctx context.Context, team string, s KeySpec) (KeyResu
 	return res, nil
 }
 
-// prepareDoppler finds the Doppler CLI, creates missing projects and checks every config exists.
-// It reads only project and config names.
-func (c *Client) prepareDoppler(ctx context.Context, targets []target) (string, []string, error) {
+// prepareDoppler finds the Doppler CLI, creates missing projects and branch configs (<env>_<suffix>
+// where <env> exists), and checks every config exists. It reads only project and config names.
+func (c *Client) prepareDoppler(ctx context.Context, targets []target) (string, []string, []string, error) {
 	path, err := c.LookPath("doppler")
 	if err != nil {
-		return "", nil, &Error{Kind: KindFailed, Message: "doppler is not on PATH; install the Doppler CLI and run `doppler login`"}
+		return "", nil, nil, &Error{Kind: KindFailed, Message: "doppler is not on PATH; install the Doppler CLI and run `doppler login`"}
 	}
 	var projects []named
 	if err := c.dopplerJSON(ctx, path, &projects, "projects", "--json"); err != nil {
-		return path, nil, err
+		return path, nil, nil, err
 	}
-	var created []string
+	var createdProjects, createdConfigs []string
 	for _, t := range targets {
 		known := slices.ContainsFunc(projects, func(p named) bool { return p.Name == t.Project })
-		if known || slices.Contains(created, t.Project) {
+		if known || slices.Contains(createdProjects, t.Project) {
 			continue
 		}
 		_, errOut, code, err := c.capture(ctx, path, "projects", "create", t.Project, "--silent",
 			"--description", "Created by eve apple key create")
 		if err != nil {
-			return path, created, err
+			return path, createdProjects, createdConfigs, err
 		}
 		if code != 0 {
-			return path, created, &Error{Kind: KindFailed, Message: fmt.Sprintf("doppler couldn't create project %s: %s", t.Project, tail(strings.TrimSpace(errOut), 4))}
+			return path, createdProjects, createdConfigs, &Error{Kind: KindFailed, Message: fmt.Sprintf("doppler couldn't create project %s: %s", t.Project, tail(strings.TrimSpace(errOut), 4))}
 		}
-		created = append(created, t.Project)
+		createdProjects = append(createdProjects, t.Project)
 	}
 	configs := map[string][]string{}
 	for _, t := range targets {
 		if _, ok := configs[t.Project]; !ok {
 			var list []named
 			if err := c.dopplerJSON(ctx, path, &list, "configs", "--project", t.Project, "--json"); err != nil {
-				return path, created, err
+				return path, createdProjects, createdConfigs, err
 			}
 			configs[t.Project] = []string{}
 			for _, l := range list {
@@ -234,10 +237,24 @@ func (c *Client) prepareDoppler(ctx context.Context, targets []target) (string, 
 			}
 		}
 		if !slices.Contains(configs[t.Project], t.Config) {
-			return path, created, usage("Doppler project %s has no config %s (it has %s)", t.Project, t.Config, strings.Join(configs[t.Project], ", "))
+			env, suffix, isBranch := strings.Cut(t.Config, "_")
+			if isBranch && suffix != "" && slices.Contains(configs[t.Project], env) {
+				_, errOut, code, err := c.capture(ctx, path, "configs", "create", t.Config,
+					"--project", t.Project, "--environment", env, "--silent")
+				if err != nil {
+					return path, createdProjects, createdConfigs, err
+				}
+				if code != 0 {
+					return path, createdProjects, createdConfigs, &Error{Kind: KindFailed, Message: fmt.Sprintf("doppler couldn't create config %s: %s", t, tail(strings.TrimSpace(errOut), 4))}
+				}
+				configs[t.Project] = append(configs[t.Project], t.Config)
+				createdConfigs = append(createdConfigs, t.String())
+				continue
+			}
+			return path, createdProjects, createdConfigs, usage("Doppler project %s has no config %s (it has %s)", t.Project, t.Config, strings.Join(configs[t.Project], ", "))
 		}
 	}
-	return path, created, nil
+	return path, createdProjects, createdConfigs, nil
 }
 
 func (c *Client) dopplerJSON(ctx context.Context, path string, out any, args ...string) error {

@@ -198,10 +198,11 @@ eve apple app create <bundle-id> --name "App Name" --sku <sku> --locale en-GB \
 - `--like` copies an existing app's capabilities and app-group use, and its same-suffix
   extensions'. Without it, use `--capability TYPE` (Apple's names, e.g. `PUSH_NOTIFICATIONS`),
   `--extension-capability TYPE` and `--app-group`.
-- `eve apple key create --name "App Name Push" --env sandbox|production|all --doppler <project>`
+- `eve apple key create --name "App Name Push" --env sandbox|production|all --doppler <project>/<config>`
   creates an APNs key (team scope by default; `--scope topic --topic <bundle-id>` for one app, in
   one environment) and stores `APNS_KEY_P8`, `APNS_KEY_ID`, `APPLE_TEAM_ID` in Doppler
-  (`<project>` means `dev`/`prd` by `--env`; `<project>/<config>` names one). Check
+  (`<project>/<env>_<slug>` creates the branch config automatically under `<env>`, e.g.
+  `apps/prd_myapp`; `<project>` alone writes root `dev`/`prd` by `--env`). Check
   `eve apple keys` first: Apple limits keys per team, so don't create one the user already has.
   If the error names a rescue file, tell the user: it's the only copy of the key.
 - `eve apple apps` and `eve apple keys` list what exists.

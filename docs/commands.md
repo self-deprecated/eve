@@ -69,7 +69,8 @@ eve apple key create --name "My App Push" --env all --doppler myapp   # myapp/de
 - `key create` makes a team key (every topic) or, with `--scope topic --topic <bundle-id>`, a
   topic key in one environment. `--doppler <project>` stores it in the configs `--env` implies
   (sandbox: `dev`, production: `prd`, all: both); `--doppler <project>/<config>` names one
-  config, and both repeat. Missing projects are created. `APNS_KEY_P8` is restricted;
+  config, and both repeat. Missing projects and branch configs (`<env>_<suffix>` under an existing
+  environment, e.g. `apps/prd_myapp`) are created automatically. `APNS_KEY_P8` is restricted;
   `APNS_KEY_ID` and `APPLE_TEAM_ID` aren't. Key names take letters, digits and spaces. If
   Doppler fails after Apple created the key, the error names a 0600 file holding the `.p8`,
   which Apple won't serve again.
