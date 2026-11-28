@@ -448,8 +448,10 @@ func TestChecksSupersedeAndJoinByWorkspace(t *testing.T) {
 		t.Fatalf("joining still replaces this checkout's older queued check: %+v", moved)
 	}
 	// A retry with the same idempotency key changes nothing.
-	resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: "driver", Verb: api.VerbCheck, IdempotencyKey: c.IdempotencyKey,
-		Source: api.JobSource{SHA256: f.sha, Workspace: "one"}})
+	resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{
+		App: "driver", Verb: api.VerbCheck, IdempotencyKey: c.IdempotencyKey,
+		Source: api.JobSource{SHA256: f.sha, Workspace: "one"},
+	})
 	var retry api.JobCreated
 	_ = json.Unmarshal(body, &retry)
 	if resp.StatusCode != http.StatusOK || retry.ID != c.ID || len(retry.Superseded) != 0 {
@@ -474,8 +476,10 @@ func TestOtherAppsBuildWithoutAServerYMLEntry(t *testing.T) {
 	if code, _ := submit("Not_An_App"); code != http.StatusBadRequest {
 		t.Fatal("an unlisted name must still be a valid app name")
 	}
-	if resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: "newapp", Verb: api.VerbExec, Source: api.JobSource{SHA256: f.sha},
-		Options: api.JobOptions{Command: []string{"true"}}}); resp.StatusCode != http.StatusForbidden {
+	if resp, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{
+		App: "newapp", Verb: api.VerbExec, Source: api.JobSource{SHA256: f.sha},
+		Options: api.JobOptions{Command: []string{"true"}},
+	}); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("exec still needs allowExec: %d %s", resp.StatusCode, body)
 	}
 

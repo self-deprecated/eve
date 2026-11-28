@@ -221,8 +221,10 @@ func TestDeleteSimulatorRefusesNonUDIDs(t *testing.T) {
 }
 
 func TestTestArgsSelectTests(t *testing.T) {
-	args := strings.Join(TestArgs(SimSpec{Project: "App.xcodeproj", Scheme: "App", TestPlan: "UI",
-		OnlyTesting: []string{"AppUITests"}, SkipTesting: []string{"AppUITests/SlowTests"}}), " ")
+	args := strings.Join(TestArgs(SimSpec{
+		Project: "App.xcodeproj", Scheme: "App", TestPlan: "UI",
+		OnlyTesting: []string{"AppUITests"}, SkipTesting: []string{"AppUITests/SlowTests"},
+	}), " ")
 	for _, want := range []string{"-testPlan UI", "-only-testing:AppUITests", "-skip-testing:AppUITests/SlowTests"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("missing %q in %s", want, args)

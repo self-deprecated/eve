@@ -96,8 +96,10 @@ func TestCheckOptions(t *testing.T) {
 		{name: "eve.yml turns reuse off", verb: api.VerbCheck, check: config.RepoCheck{Reuse: &off}, want: api.JobOptions{NoReuse: true}},
 		{name: "--reuse beats eve.yml", verb: api.VerbCheck, check: config.RepoCheck{Reuse: &off}, f: submitFlags{reuse: true}, want: api.JobOptions{}},
 		{name: "--no-reuse beats the default", verb: api.VerbCheck, f: submitFlags{noReuse: true}, want: api.JobOptions{NoReuse: true}},
-		{name: "groups and supersede", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"ui"}, noSupersede: true},
-			want: api.JobOptions{Tests: []string{"ui"}, NoSupersede: true}},
+		{
+			name: "groups and supersede", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"ui"}, noSupersede: true},
+			want: api.JobOptions{Tests: []string{"ui"}, NoSupersede: true},
+		},
 		{name: "contradiction", verb: api.VerbCheck, f: submitFlags{reuse: true, noReuse: true}, wantErr: "contradict"},
 		{name: "unknown group", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"perf"}}, wantErr: `no test group "perf"`},
 		{name: "check only", verb: api.VerbTestflight, f: submitFlags{tests: []string{"ui"}}, wantErr: "are for check"},
