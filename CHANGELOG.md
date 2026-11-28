@@ -17,6 +17,12 @@
   `--no-reuse`, decide.
 - API level 3: this client refuses older servers. Update the build Mac first.
 
+### Simulator retention, tighter
+- A passed job's Simulator is deleted at the next sweep, and others after `deleteAfter`, now
+  2h by default (was 12h). On Quartz, 12h kept 50 devices and 107 GB; with the disk at 7 GB
+  free, fresh Simulators timed out booting and checks failed `simulator.unavailable`.
+  `deleteAfter: 0s` still keeps every device.
+
 ### Apps without a server.yml entry
 - `otherApps` in server.yml: with `allow: true`, any app name builds with the settings under it,
   and its bundle id is `bundleId` with `{app}` replaced by the name. Adding an app is then an

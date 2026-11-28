@@ -58,9 +58,11 @@ Several agents can share one build Mac, and checks queue. Two things keep the qu
   newer job with `eve wait <newer job>` instead of resubmitting. `--no-supersede` keeps them.
 - A check of the same tree and test groups that another checkout already has queued or running is
   **joined** instead of run twice: submit prints "joined …" and you wait on that job. Its result
-  is a real run of your exact tree. `--no-reuse` (or eve.yml `check.reuse: false`) always runs. Eve leases each fresh device through the test, then shuts it down on
-success, failure or cancellation, and deletes it 12h later (server `simulators.deleteAfter`) unless
-it has been booted since. A `simulator_cleanup` result note
+  is a real run of your exact tree. `--no-reuse` (or eve.yml `check.reuse: false`) always runs.
+
+Eve leases each fresh test device through the test, then shuts it down on success, failure or
+cancellation. It deletes a passed job's device within a minute, and any other 2h later (server
+`simulators.deleteAfter`), unless it has been booted since. A `simulator_cleanup` result note
 means teardown was deferred; inspect `eve simulator list` on the build Mac. Do not use a pending
 Eve-owned device through T3 Device, agent-device, Indentured or Simulator.app until
 `eve simulator renew <udid> --for 30m --json` succeeds; wait for its Eve job to finish. Use the

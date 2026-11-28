@@ -40,7 +40,9 @@ type SimulatorSettings struct {
 	IdleTimeout      *Duration `yaml:"idleTimeout"`      // nil: 15m; zero: disable automatic retry/recovery
 	ShutdownTimeout  Duration  `yaml:"shutdownTimeout"`  // zero: 30s
 	MaxLeaseDuration Duration  `yaml:"maxLeaseDuration"` // zero: 1h, per acquisition/renewal
-	DeleteAfter      *Duration `yaml:"deleteAfter"`      // nil: 12h after shutdown settles; zero: keep devices
+	// DeleteAfter keeps a settled device for inspection (nil: 2h after shutdown settles; zero:
+	// keep devices). A device whose job succeeded goes at the next sweep, unless this is zero.
+	DeleteAfter      *Duration `yaml:"deleteAfter"`
 	ProtectedDevices []string  `yaml:"protectedDevices"`
 }
 
@@ -54,7 +56,7 @@ func (s SimulatorSettings) IdleAfter() time.Duration {
 // DeleteSettledAfter is how long a settled, still-stopped device is kept before deletion.
 func (s SimulatorSettings) DeleteSettledAfter() time.Duration {
 	if s.DeleteAfter == nil {
-		return 12 * time.Hour
+		return 2 * time.Hour
 	}
 	return time.Duration(*s.DeleteAfter)
 }

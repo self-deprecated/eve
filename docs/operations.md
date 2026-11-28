@@ -51,9 +51,11 @@ never runs `shutdown all`, and never erases a Simulator's contents.
 
 ### Deleting settled devices
 
-Each test device takes several gigabytes, and a busy host creates dozens a day. Eve
-therefore **deletes** a settled device `deleteAfter` (default 12h) after its shutdown settled,
-during the same once-a-minute sweep. Deletion applies only while the device is provably still
+Each test device takes one to several gigabytes, and a busy host creates dozens a day. Eve
+therefore **deletes** a settled device `deleteAfter` (default 2h) after its shutdown settled,
+during the same once-a-minute sweep, and the device of a job that **succeeded** at the next sweep:
+a passing run leaves nothing to inspect. (With 12h, 2026-11-28: 50 devices held 107 GB, the
+disk fell to 7 GB free, and fresh Simulators stopped booting within `bootstatus`'s 4 minutes.) Deletion applies only while the device is provably still
 Eve's: the recorded UDID and exact name are in a fresh inventory, it is `Shutdown`, its last
 boot is not after the settle time, and it is not in `protectedDevices`. The last boot is the
 inventory's `lastUsedAt` (CoreSimulator sets it at boot, not shutdown) or, on older Xcode
@@ -67,7 +69,7 @@ retried on the next sweep. Deleted records stay in `eve.db` with `deletedAt` and
 first time it opens it, so an older `eve serve` still running can settle devices without a settle
 time; each sweep starts their grace period at their recorded shutdown. `eve doctor` warns when
 the server's build differs from the client's: on the build Mac, that means `eve serve` has not
-been restarted on the newly activated eve and lacks its fixes. `deleteAfter: 0s` keeps stopped devices indefinitely, as before. Devices created by
+been restarted on the newly activated eve and lacks its fixes. `deleteAfter: 0s` keeps stopped devices indefinitely, passed jobs' too. Devices created by
 `exec`/`pre` scripts and shared devices are never deleted by Eve.
 
 ### Configuration and borrowing
@@ -79,12 +81,12 @@ simulators:
   idleTimeout: 15m          # default; 0s disables automatic retry/recovery, not job teardown
   shutdownTimeout: 30s     # default; 1s–2m (omitted or 0s uses the default)
   maxLeaseDuration: 1h     # maximum requested time per acquisition/renewal; 0s uses 1h
-  deleteAfter: 12h         # default; delete settled, still-stopped devices; 0s keeps them
+  deleteAfter: 2h          # default; delete settled, still-stopped devices (passed jobs' at once); 0s keeps them
   protectedDevices: []     # operator-only indefinite exclusions, independent of agent leases
 ```
 
 Through home-manager these are `services.eve.settings.simulators` with the same fields; for
-example `idleTimeout = "15m"; maxLeaseDuration = "1h"; deleteAfter = "12h";`. The maximum must be at least one second.
+example `idleTimeout = "15m"; maxLeaseDuration = "1h"; deleteAfter = "2h";`. The maximum must be at least one second.
 Each new request is checked against this server setting. Reducing it applies to new grants and
 renewals; an already granted deadline remains valid until its advertised expiry.
 

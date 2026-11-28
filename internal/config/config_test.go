@@ -194,9 +194,9 @@ func TestSimulatorLifecycleConfiguration(t *testing.T) {
 		idle, shutdown, delete time.Duration
 		invalid                bool
 	}{
-		{"", 15 * time.Minute, 30 * time.Second, 12 * time.Hour, false},
-		{"simulators: {idleTimeout: 0s, shutdownTimeout: 5s}\n", 0, 5 * time.Second, 12 * time.Hour, false},
-		{"simulators: {idleTimeout: 45m, protectedDevices: [2A8D25F8-B2D2-4E62-9CCE-A0A0C764B856]}\n", 45 * time.Minute, 30 * time.Second, 12 * time.Hour, false},
+		{"", 15 * time.Minute, 30 * time.Second, 2 * time.Hour, false},
+		{"simulators: {idleTimeout: 0s, shutdownTimeout: 5s}\n", 0, 5 * time.Second, 2 * time.Hour, false},
+		{"simulators: {idleTimeout: 45m, protectedDevices: [2A8D25F8-B2D2-4E62-9CCE-A0A0C764B856]}\n", 45 * time.Minute, 30 * time.Second, 2 * time.Hour, false},
 		{"simulators: {deleteAfter: 2h}\n", 15 * time.Minute, 30 * time.Second, 2 * time.Hour, false},
 		{"simulators: {deleteAfter: 0s}\n", 15 * time.Minute, 30 * time.Second, 0, false},
 		{"simulators: {deleteAfter: -1h}\n", 0, 0, 0, true},

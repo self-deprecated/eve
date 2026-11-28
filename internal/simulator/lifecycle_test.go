@@ -572,13 +572,13 @@ func (r *rig) listings() int {
 func TestSettledDeviceIsDeletedOnceAfterDefaultGrace(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
-	r.now = settled.Add(12*time.Hour - time.Millisecond)
+	r.now = settled.Add(2*time.Hour - time.Millisecond)
 	listed := r.listings()
 	r.sweep(t)
 	if len(r.deletes) != 0 || r.listings() != listed {
 		t.Fatal("deleted, or listed devices, before the grace period", r.deletes)
 	}
-	r.now = settled.Add(12 * time.Hour)
+	r.now = settled.Add(2 * time.Hour)
 	r.sweep(t)
 	if !slices.Equal(r.deletes, []string{ownedID}) || !r.record(t).DeletedAt.Equal(r.now) {
 		t.Fatalf("%v %+v", r.deletes, r.record(t))
@@ -613,7 +613,7 @@ func TestDeviceSettledByOlderServerIsDeletedAfterGrace(t *testing.T) {
 	if d := r.record(t); len(r.deletes) != 0 || !d.SettledAt.Equal(settled) {
 		t.Fatalf("grace must start at the old server's shutdown: %v %+v", r.deletes, d)
 	}
-	r.now = settled.Add(12 * time.Hour)
+	r.now = settled.Add(2 * time.Hour)
 	r.sweep(t)
 	if !slices.Equal(r.deletes, []string{ownedID}) || !r.record(t).DeletedAt.Equal(r.now) {
 		t.Fatalf("%v %+v", r.deletes, r.record(t))
@@ -680,7 +680,7 @@ func TestDeviceAlreadyGoneEndsLifecycleWithoutCommand(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
 	r.device = xcode.SimDevice{} // deleted by hand or by another tool
-	r.now = settled.Add(12 * time.Hour)
+	r.now = settled.Add(2 * time.Hour)
 	r.sweep(t)
 	if len(r.deletes) != 0 || !r.record(t).DeletedAt.Equal(r.now) {
 		t.Fatalf("%v %+v", r.deletes, r.record(t))
@@ -690,7 +690,7 @@ func TestDeviceAlreadyGoneEndsLifecycleWithoutCommand(t *testing.T) {
 func TestFailedDeletionIsReportedAndRetried(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
-	r.now = settled.Add(12 * time.Hour)
+	r.now = settled.Add(2 * time.Hour)
 	r.deleteError = true
 	if err := r.m.Sweep(context.Background(), r.tools); err == nil || !strings.Contains(err.Error(), "Unable to delete device") {
 		t.Fatal(err)
@@ -703,5 +703,31 @@ func TestFailedDeletionIsReportedAndRetried(t *testing.T) {
 	r.sweep(t)
 	if d := r.record(t); len(r.deletes) != 2 || d.DeletedAt.IsZero() || d.LastError != "" {
 		t.Fatalf("%v %+v", r.deletes, d)
+	}
+}
+
+func TestPassedJobsDeviceIsDeletedWithoutGrace(t *testing.T) {
+	r := newRig(t)
+	if _, _, err := r.m.Store.Transition(context.Background(), r.job.ID, store.Transition{To: api.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	settled := r.settle(t)
+	r.now = settled.Add(time.Minute)
+	r.sweep(t)
+	if !slices.Equal(r.deletes, []string{ownedID}) {
+		t.Fatal("a passed job's device has nothing to inspect: delete it at the next sweep", r.deletes)
+	}
+
+	r = newRig(t)
+	zero := config.Duration(0)
+	r.m.Settings = config.SimulatorSettings{DeleteAfter: &zero}
+	if _, _, err := r.m.Store.Transition(context.Background(), r.job.ID, store.Transition{To: api.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	settled = r.settle(t)
+	r.now = settled.Add(time.Hour)
+	r.sweep(t)
+	if len(r.deletes) != 0 {
+		t.Fatal("deleteAfter: 0s keeps every device, passed or not")
 	}
 }
