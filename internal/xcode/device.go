@@ -64,6 +64,12 @@ func (t Tools) BuiltApp(ctx context.Context, s DeviceSpec, bundleID string) (str
 	return "", fmt.Errorf("found %d apps in %s, none with bundle id %s", len(apps), dir, bundleID)
 }
 
+// AppBundleID is the bundle identifier a built app declares in its Info.plist: what to launch, which a
+// configuration may make other than the server's (a debug app installed beside the store's).
+func (t Tools) AppBundleID(ctx context.Context, app string) (string, error) {
+	return t.plistValue(ctx, filepath.Join(app, "Info.plist"), "CFBundleIdentifier")
+}
+
 // Device is a device CoreDevice knows about.
 type Device struct {
 	ID       string // CoreDevice identifier

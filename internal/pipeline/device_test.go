@@ -49,6 +49,8 @@ type deviceSim struct {
 	install []string
 	launch  []string
 	order   []string
+	// bundleID is what the built app's Info.plist declares; empty, plutil finds nothing.
+	bundleID string
 }
 
 func next(s *[]string) string {
@@ -66,6 +68,11 @@ func (s *deviceSim) handle(c run.Cmd) (string, int, error) {
 	switch {
 	case c.Name == "/usr/bin/xcode-select":
 		return "/Applications/Xcode.app/Contents/Developer\n", 0, nil
+	case c.Name == "/usr/bin/plutil":
+		if s.bundleID == "" {
+			return "", 1, nil
+		}
+		return s.bundleID + "\n", 0, nil
 	case c.Name == "/usr/bin/xcodebuild" && a[0] == "build":
 		s.order = append(s.order, "build")
 		i := slices.Index(a, "-derivedDataPath")
@@ -182,6 +189,20 @@ func TestDeviceBuildsInstallsAndLaunchesOnThePairedIPhone(t *testing.T) {
 	l, _ := h.f.Find("devicectl device process launch")
 	if !slices.Contains(l.Args, "--terminate-existing") || l.Args[len(l.Args)-1] != "ai.selfdeprecated.driver" {
 		t.Fatalf("launch %v", l.Args)
+	}
+}
+
+func TestDeviceLaunchesTheAppItInstalled(t *testing.T) {
+	// A configuration with its own bundle id (a debug app beside the store's): launching the server's
+	// would restart the other app on the phone.
+	sim := &deviceSim{install: []string{ok}, launch: []string{ok}, bundleID: "ai.selfdeprecated.driver.debug"}
+	h := newDeviceHarness(t, sim)
+	if got := h.run(t, api.JobOptions{}); got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	l, _ := h.f.Find("devicectl device process launch")
+	if l.Args[len(l.Args)-1] != "ai.selfdeprecated.driver.debug" {
+		t.Fatalf("launch %v: the installed app's bundle id", l.Args)
 	}
 }
 

@@ -138,6 +138,12 @@ func (p *Device) build(jc *queue.JobCtx, ws *workspace, kept string) (string, er
 func (p *Device) installAndLaunch(jc *queue.JobCtx, ws *workspace, dev xcode.Device, app string) error {
 	// The phone's identifiers are personal; keep them out of the install and launch logs.
 	ws.secrets = append(ws.secrets, dev.Identifiers()...)
+	// Launch what was installed: a configuration may give the app its own bundle id (a debug app beside
+	// the store's), and launching the server's would restart the other app on the phone.
+	launchID := ws.app.BundleID
+	if id, err := ws.tools.AppBundleID(jc.Ctx, app); err == nil && id != "" {
+		launchID = id
+	}
 	var deadline time.Time
 	steps := []struct {
 		state api.State
@@ -146,7 +152,7 @@ func (p *Device) installAndLaunch(jc *queue.JobCtx, ws *workspace, dev xcode.Dev
 	}{
 		{api.StateInstalling, "installing on " + dev.Name, func(log io.Writer) error { return ws.tools.Install(jc.Ctx, dev.ID, app, log) }},
 		{api.StateLaunching, "launching on " + dev.Name, func(log io.Writer) error {
-			return ws.tools.Launch(jc.Ctx, dev.ID, ws.app.BundleID, log)
+			return ws.tools.Launch(jc.Ctx, dev.ID, launchID, log)
 		}},
 	}
 	for _, s := range steps {
