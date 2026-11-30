@@ -11,6 +11,10 @@ import (
 // Zero ReleasedAt is a lease, not an age-based expiry. Settled devices are never shut down
 // again: a later boot may belong to another workflow or a person. A settled device that is
 // still stopped and unbooted since SettledAt may be deleted once; DeletedAt records that.
+//
+// A warm device (Warm set) is instead shared by checks on one device type and runtime: it stays
+// booted between them, JobID is the latest check to use it, and it has no job lease to release.
+// Retiring it clears Warm and releases it, after which it follows the lifecycle above.
 type Simulator struct {
 	UDID            string    `json:"udid"`
 	Name            string    `json:"name"`
@@ -23,6 +27,9 @@ type Simulator struct {
 	LeaseUntil      time.Time `json:"leaseUntil"`
 	LastAttemptAt   time.Time `json:"lastAttemptAt"`
 	LastError       string    `json:"lastError,omitempty"`
+	Warm            string    `json:"warm,omitempty"` // "<device type> <runtime>"
+	Uses            int       `json:"uses,omitempty"`
+	UsedAt          time.Time `json:"usedAt"`
 }
 
 func (s *Store) RegisterSimulator(ctx context.Context, id, name, job string) error {
@@ -30,8 +37,26 @@ func (s *Store) RegisterSimulator(ctx context.Context, id, name, job string) err
 	return err
 }
 
+// RegisterWarmSimulator records a new warm device for its first check, before it boots.
+func (s *Store) RegisterWarmSimulator(ctx context.Context, id, name, job, warm string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO simulators (udid,name,job_id,warm,uses,used_at) VALUES (?,?,?,?,1,?)`, id, name, job, warm, ms(at))
+	return err
+}
+
+// UseWarmSimulator hands a warm device to the next check.
+func (s *Store) UseWarmSimulator(ctx context.Context, id, job string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE simulators SET job_id=?,uses=uses+1,used_at=? WHERE udid=? AND warm<>''`, job, ms(at), id)
+	return err
+}
+
+// RetireWarmSimulator stops sharing a warm device and releases it for shutdown and deletion.
+func (s *Store) RetireWarmSimulator(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE simulators SET warm='',released_at=? WHERE udid=? AND warm<>''`, ms(at), id)
+	return err
+}
+
 func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT udid,name,job_id,released_at,settled,settled_at,deleted_at,protected,lease_until,last_attempt_at,last_error FROM simulators ORDER BY last_attempt_at,udid`)
+	rows, err := s.db.QueryContext(ctx, `SELECT udid,name,job_id,released_at,settled,settled_at,deleted_at,protected,lease_until,last_attempt_at,last_error,warm,uses,used_at FROM simulators ORDER BY last_attempt_at,udid`)
 	if err != nil {
 		return nil, err
 	}
@@ -39,8 +64,8 @@ func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
 	out := []Simulator{}
 	for rows.Next() {
 		var d Simulator
-		var released, settledAt, deletedAt, attempted, until int64
-		if err := rows.Scan(&d.UDID, &d.Name, &d.JobID, &released, &d.Settled, &settledAt, &deletedAt, &d.LegacyProtected, &until, &attempted, &d.LastError); err != nil {
+		var released, settledAt, deletedAt, attempted, until, used int64
+		if err := rows.Scan(&d.UDID, &d.Name, &d.JobID, &released, &d.Settled, &settledAt, &deletedAt, &d.LegacyProtected, &until, &attempted, &d.LastError, &d.Warm, &d.Uses, &used); err != nil {
 			return nil, err
 		}
 		d.ReleasedAt = fromMS(released)
@@ -48,6 +73,7 @@ func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
 		d.DeletedAt = fromMS(deletedAt)
 		d.LastAttemptAt = fromMS(attempted)
 		d.LeaseUntil = fromMS(until)
+		d.UsedAt = fromMS(used)
 		out = append(out, d)
 	}
 	return out, rows.Err()

@@ -141,6 +141,10 @@ func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 		if !d.DeletedAt.IsZero() {
 			continue
 		}
+		if d.Warm != "" {
+			m.sweepWarm(ctx, tools, d)
+			continue
+		}
 		if d.Settled {
 			if keep <= 0 || d.SettledAt.IsZero() || m.protected(d) {
 				continue

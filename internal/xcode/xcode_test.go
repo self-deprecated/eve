@@ -234,3 +234,15 @@ func TestTestArgsSelectTests(t *testing.T) {
 		t.Errorf("no selection means none: %s", args)
 	}
 }
+
+func TestParseUserAppsKeepsOnlyAppsIOSDidNotShip(t *testing.T) {
+	got, err := parseUserApps([]byte(`{"com.apple.Preferences":{"ApplicationType":"System"},
+		"ai.selfdeprecated.lineage.uitests.xctrunner":{"ApplicationType":"User"},
+		"ai.selfdeprecated.lineage":{"ApplicationType":"User"}}`))
+	if err != nil || !slices.Equal(got, []string{"ai.selfdeprecated.lineage", "ai.selfdeprecated.lineage.uitests.xctrunner"}) {
+		t.Fatal(got, err)
+	}
+	if _, err := parseUserApps([]byte("{ not json")); err == nil {
+		t.Fatal("unreadable output must fail the reset")
+	}
+}

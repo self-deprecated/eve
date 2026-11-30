@@ -97,6 +97,9 @@ func simulatorCmd(env *Env, load func() (*config.Server, error)) *cobra.Command 
 			}
 			for _, v := range views {
 				state := "job-leased"
+				if v.Warm != "" {
+					state = fmt.Sprintf("warm(%d checks)", v.Uses)
+				}
 				if !v.ReleasedAt.IsZero() {
 					state = "pending"
 				}

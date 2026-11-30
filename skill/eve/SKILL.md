@@ -45,7 +45,9 @@ If the waiting command died (harness restart, session ended), the build carried 
 outcome nobody has seen.
 
 `eve submit check --wait` builds for the Simulator (signed ad hoc, never uploaded). By default it
-**only builds**: tests run only when eve.yml sets `check: {test: true}`, on a fresh Simulator. A
+**only builds**: tests run only when eve.yml sets `check: {test: true}`, on a Simulator that checks
+share: before yours, eve uninstalls every app iOS did not ship and resets permissions and the
+keychain, so your app always starts from a fresh install. A
 failing test exits 1 with `failure.class: test.failed`; `tests.failures` names the first failing
 tests and their assertions. If eve.yml defines `check.groups`, a check runs only the `default`
 group; add `--tests ui` (or `--tests all`) when your change needs the slower groups, such as UI
@@ -60,10 +62,11 @@ Several agents can share one build Mac, and checks queue. Two things keep the qu
   **joined** instead of run twice: submit prints "joined …" and you wait on that job. Its result
   is a real run of your exact tree. `--no-reuse` (or eve.yml `check.reuse: false`) always runs.
 
-Eve leases each fresh test device through the test, then shuts it down on success, failure or
-cancellation. It deletes a passed job's device within a minute, and any other 2h later (server
-`simulators.deleteAfter`), unless it has been booted since. A `simulator_cleanup` result note
-means teardown was deferred; inspect `eve simulator list` on the build Mac. Do not use a pending
+The shared device stays booted between checks (`eve simulator list` shows it as `warm`). Eve
+replaces it when it cannot be reset or a check fails for a reason other than its code, then
+shuts the old one down and deletes it 2h later (server `simulators.deleteAfter`), or within a
+minute if its last check passed, unless it has been booted since. Do not borrow the warm
+device: a borrowed device is replaced, not shared. Do not use a pending
 Eve-owned device through T3 Device, agent-device, Indentured or Simulator.app until
 `eve simulator renew <udid> --for 30m --json` succeeds; wait for its Eve job to finish. Use the
 returned `leaseUntil` deadline: renew before expiry while still using it, and stop using it if

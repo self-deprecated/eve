@@ -14,22 +14,30 @@ those scripts create are outside this registry. Those scripts must explicitly sh
 owned devices on success/failure/cancellation; a successful Eve job alone does not establish
 device ownership. Shared devices need coordination with their actual owner, as described below.
 
-A test still starts with a fresh `eve-<job>` device. Eve records its exact UDID, original name
-and owning job in the `simulators` table of `<dataDir>/eve.db` **before booting it**. The lease
-lasts throughout boot and test execution; it never expires because of low CPU, age, an old
-CoreSimulator `lastUsedAt`, lack of input, or lack of command output. A create/registration
-failure may leave a stopped, unregistered device for manual review; Eve never boots it.
+### Warm devices
 
-Completion, compile/test failure, partial boot failure, cancellation and graceful server stop
-all attempt **shutdown**, preserving installed apps, data and the device definition. Shutdown
+Checks share one booted **warm** device per device type and runtime (design §6.5 says why).
+Eve records a new one's exact UDID, original name (`eve-warm-<job>`) and job in the `simulators`
+table of `<dataDir>/eve.db` **before booting it**. Before each later check it checks the device
+against a fresh inventory (same UDID and exact name, `Booted`, or `Shutdown` and then booted),
+uninstalls every app iOS did not ship and resets privacy permissions and the keychain. It never
+erases it. `eve simulator list` shows it as `warm(<n> checks)`, with the latest check as its job.
+A device that fails any of that, is borrowed or protected, or has served 50 checks is
+**retired** and replaced by a new one; so is the device of a check that failed for a reason
+other than a compile error or failing tests, and one unused for 6 hours (at the once-a-minute
+sweep). A retired device is released and shut down at once, then follows the rest of this
+lifecycle like any other. A create/registration failure may leave a stopped, unregistered device
+for manual review; Eve never boots it.
+
+Retirement (including after a failed boot) attempts **shutdown**, preserving installed apps,
+data and the device definition; a cancelled check or a server stop leaves the warm device
+booted. Shutdown
 uses a cancellation-independent deadline (default 30 seconds; the command runner can then take
 up to 20 seconds to kill its process group). Teardown waits for brief borrow-lock contention
-within that same deadline. Cleanup runs before the check publishes its
-result. Both LaunchAgent definitions allow 240 seconds for graceful exit, including the
-maximum configured cleanup deadline and build/HTTP drain. A cleanup failure adds a
-`simulator_cleanup` result note and leaves the released lease
-pending; it does not turn passing tests into failing tests. `eve simulator list` retains the
-last error and JSON includes the release and last-attempt times.
+within that same deadline. Both LaunchAgent definitions allow 240 seconds for graceful exit, including the
+maximum configured cleanup deadline and build/HTTP drain. A failed shutdown leaves the
+released lease pending for the sweep and never changes a check's outcome. `eve simulator list`
+retains the last error and JSON includes the release and last-attempt times.
 
 The worker checks pending cleanup at most once a minute while it can acquire the same host
 lock used by `eve run`. After the idle timeout, it retries only explicitly released leases.
@@ -47,12 +55,13 @@ missing, malformed or unknown-state inventory is left for review, with an error 
 an inferred shutdown. Already stopped devices settle without a shutdown command. Once
 shutdown succeeds, the record settles permanently: a later boot by a human or another
 workflow does **not** cause Eve to shut it down again. Eve never adopts devices by name,
-never runs `shutdown all`, and never erases a Simulator's contents.
+never runs `shutdown all`, and never erases a Simulator's contents; the only data it removes
+from a device it keeps is a warm device's apps.
 
 ### Deleting settled devices
 
-Each test device takes one to several gigabytes, and a busy host creates dozens a day. Eve
-therefore **deletes** a settled device `deleteAfter` (default 2h) after its shutdown settled,
+Each test device takes one to several gigabytes, and before warm devices a busy host created
+dozens a day. Eve therefore **deletes** a settled device `deleteAfter` (default 2h) after its shutdown settled,
 during the same once-a-minute sweep, and the device of a job that **succeeded** at the next sweep:
 a passing run leaves nothing to inspect. (With 12h, 2026-11-28: 50 devices held 107 GB, the
 disk fell to 7 GB free, and fresh Simulators stopped booting within `bootstatus`'s 4 minutes.) Deletion applies only while the device is provably still

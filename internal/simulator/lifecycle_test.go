@@ -34,7 +34,8 @@ type rig struct {
 	deletes        []string
 }
 
-func newRig(t *testing.T) *rig {
+// newRig registers one device for a testing job: a job's own device, or a warm one.
+func newRig(t *testing.T, warm ...bool) *rig {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "eve.db"))
@@ -52,7 +53,14 @@ func newRig(t *testing.T) *rig {
 	r := &rig{job: j, now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC), device: xcode.SimDevice{UDID: ownedID, Name: "eve-" + j.ID, State: "Booted"}}
 	r.device.LastUsedAt = r.now.Format(time.RFC3339) // CoreSimulator sets it at boot
 	r.m = &Manager{Store: st, DataDir: dir, Now: func() time.Time { return r.now }}
-	if err := st.RegisterSimulator(context.Background(), ownedID, r.device.Name, j.ID); err != nil {
+	register := func() error { return st.RegisterSimulator(context.Background(), ownedID, r.device.Name, j.ID) }
+	if len(warm) > 0 && warm[0] {
+		r.device.Name = "eve-warm-" + j.ID
+		register = func() error {
+			return st.RegisterWarmSimulator(context.Background(), ownedID, r.device.Name, j.ID, "iPhone-17-Pro iOS-26-5", r.now)
+		}
+	}
+	if err := register(); err != nil {
 		t.Fatal(err)
 	}
 	r.fake = &run.Fake{Handler: func(c run.Cmd) (string, int, error) {
@@ -729,5 +737,37 @@ func TestPassedJobsDeviceIsDeletedWithoutGrace(t *testing.T) {
 	r.sweep(t)
 	if len(r.deletes) != 0 {
 		t.Fatal("deleteAfter: 0s keeps every device, passed or not")
+	}
+}
+
+func TestSweepRetiresAWarmDeviceOnlyAfterItSatUnused(t *testing.T) {
+	r := newRig(t, true)
+	r.now = r.now.Add(WarmIdle - time.Minute)
+	r.sweep(t)
+	if d := r.record(t); len(r.shutdowns) != 0 || d.Warm == "" || d.Settled {
+		t.Fatalf("a warm device in recent use stays booted: %v %+v", r.shutdowns, d)
+	}
+	r.now = r.now.Add(time.Minute)
+	r.sweep(t)
+	d := r.record(t)
+	if !slices.Equal(r.shutdowns, []string{ownedID}) || d.Warm != "" || !d.Settled || d.ReleasedAt.IsZero() {
+		t.Fatalf("an unused warm device must be retired and shut down: %v %+v", r.shutdowns, d)
+	}
+	r.now = r.now.Add(r.m.Settings.DeleteSettledAfter())
+	r.sweep(t)
+	if d := r.record(t); !slices.Equal(r.deletes, []string{ownedID}) || d.DeletedAt.IsZero() {
+		t.Fatalf("a retired device then follows the usual deletion: %v %+v", r.deletes, d)
+	}
+}
+
+func TestSweepKeepsABorrowedWarmDevice(t *testing.T) {
+	r := newRig(t, true)
+	r.now = r.now.Add(WarmIdle)
+	if _, err := r.m.Renew(context.Background(), ownedID, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	r.sweep(t)
+	if d := r.record(t); len(r.shutdowns) != 0 || d.Warm == "" {
+		t.Fatalf("a borrowed warm device must not be retired: %v %+v", r.shutdowns, d)
 	}
 }

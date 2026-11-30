@@ -140,6 +140,9 @@ var migrations = []string{
 	`ALTER TABLE jobs ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE jobs ADD COLUMN shared INTEGER NOT NULL DEFAULT 0`,
 	`CREATE INDEX jobs_fingerprint ON jobs(fingerprint, state)`,
+	`ALTER TABLE simulators ADD COLUMN warm TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE simulators ADD COLUMN uses INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE simulators ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

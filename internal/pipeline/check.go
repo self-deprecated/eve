@@ -65,10 +65,11 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 // Watch is never called: check jobs do not park.
 func (c *Check) Watch(*queue.JobCtx) error { return nil }
 
-// test runs the scheme's tests on one fresh Simulator: all of them, or each named group in
-// order ("default" first), stopping after the first group that fails.
+// test runs the scheme's tests on the warm Simulator for the device type and runtime: all of
+// them, or each named group in order ("default" first), stopping after the first group that
+// fails.
 func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups []string) error {
-	if err := jc.Enter(api.StateTesting, "creating a fresh Simulator"); err != nil {
+	if err := jc.Enter(api.StateTesting, "getting a Simulator"); err != nil {
 		return err
 	}
 	runtimes, err := ws.tools.Runtimes(jc.Ctx)
@@ -79,38 +80,20 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	if err != nil {
 		return c.simErr(jc, err)
 	}
-	name := xcode.SimulatorPrefix + jc.Job.ID
-	id, err := ws.tools.CreateSimulator(jc.Ctx, name, deviceType, runtime)
+	lifecycle := simulator.Manager{Store: c.Store, DataDir: c.Config.DataDir, Settings: c.Config.Simulators, Now: c.Now}
+	id, got, err := lifecycle.Warm(jc.Ctx, ws.tools, deviceType, runtime, jc.Job.ID)
 	if err != nil {
 		return c.simErr(jc, err)
 	}
-	// Register before boot: a crash or failed database write must never leave an untracked
-	// booted device. A create/register gap leaves only a stopped device for manual review.
-	if err := c.Store.RegisterSimulator(jc.Ctx, id, name, jc.Job.ID); err != nil {
-		return err
-	}
-	lifecycle := simulator.Manager{Store: c.Store, DataDir: c.Config.DataDir, Settings: c.Config.Simulators, Now: c.Now}
-	cleaned := false
-	cleanup := func() {
-		if cleaned {
-			return
-		}
-		cleaned = true
-		if err := lifecycle.Release(jc.Ctx, ws.tools, id); err != nil {
-			detail := "Simulator " + id + " cleanup deferred: " + err.Error() + "; see eve simulator list"
-			jc.Note(detail)
-			_ = jc.Update(func(j *store.Job) {
-				j.Result.Notes = append(j.Result.Notes, api.Note{Kind: "simulator_cleanup", Detail: detail})
-			})
-		}
-	}
-	defer cleanup()
-	if err := ws.tools.BootSimulator(jc.Ctx, id); err != nil {
-		cleanup()
-		return c.simErr(jc, err)
-	}
 	sim := simLabel(deviceType, runtime)
-	jc.Note("building and testing on " + sim)
+	jc.Note(got + "; building and testing on " + sim)
+	// A failure the code does not explain may have left the device broken: the next check
+	// gets a new one rather than inherit it.
+	defer func() {
+		if f := jc.Job.Result.Failure; jc.Job.State.Terminal() && f != nil && !codeFailure(f.Class) {
+			lifecycle.Retire(jc.Ctx, ws.tools, id)
+		}
+	}()
 
 	spec.SimulatorID = id
 	logPath := jc.LogPath("test")
@@ -140,8 +123,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 			return ws.tools.Test(jc.Ctx, gspec, log)
 		})
 		if errors.Is(jc.Ctx.Err(), context.Canceled) {
-			cleanup()
-			return jc.Ctx.Err()
+			return jc.Ctx.Err() // the next check's reset stops whatever was left running
 		}
 		var sum xcode.TestSummary
 		sum, sumErr = xcode.TestSummary{}, errors.New("no result bundle")
@@ -159,8 +141,6 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 			break
 		}
 	}
-	cleanup() // before publishing the result, including a cleanup note if shutdown failed
-
 	if tests != nil {
 		tests.NotRun = notRun
 		if err := jc.Update(func(j *store.Job) { j.Result.Tests = tests }); err != nil {
@@ -189,6 +169,12 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	return jc.Succeed(msg, nil)
 }
 
+// codeFailure says whether a failure class is the code's own (a compile error, a failing test),
+// which leaves the Simulator fine for the next check.
+func codeFailure(class string) bool {
+	return strings.HasPrefix(class, "build.") || strings.HasPrefix(class, "tests.") || class == "test.failed"
+}
+
 // writeLog runs fn with a redacting log file at path, without classifying a failure.
 func (d *Deps) writeLog(ws *workspace, path string, fn func(io.Writer) error) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -212,7 +198,7 @@ func (c *Check) simErr(jc *queue.JobCtx, err error) error {
 		hint = "The Simulator never finished booting. The build Mac may be short of memory or CoreSimulator stuck; " +
 			"ask the user to check the Mac, then resubmit."
 	}
-	_ = jc.Fail("simulator.unavailable", "could not get a fresh Simulator: "+err.Error(), hint, nil)
+	_ = jc.Fail("simulator.unavailable", "could not get a Simulator: "+err.Error(), hint, nil)
 	return errHandled
 }
 

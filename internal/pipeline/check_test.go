@@ -8,15 +8,20 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/queue"
 	"github.com/self-deprecated/eve/internal/run"
+	"github.com/self-deprecated/eve/internal/simulator"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
-const simUDID = "0825B3D6-A17B-49A1-AC3C-0DADB895B9F8"
+const (
+	simUDID  = "0825B3D6-A17B-49A1-AC3C-0DADB895B9F8"
+	simUDID2 = "2A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"
+)
 
 // simctlSim answers like simctl, xcodebuild test and xcresulttool.
 type simctlSim struct {
@@ -29,9 +34,12 @@ type simctlSim struct {
 	orphans         []string
 	created         []string
 	shutdown        []string
-	name            string
-	state           string
+	boots           []string
+	uninstalled     []string
+	resets          []string
+	devices         []*fakeDevice // in creation order; the first gets simUDID, the second simUDID2
 	bootFailure     string
+	resetFailure    bool
 	shutdownFailure bool
 	onBoot          func()
 	onCreate        func()
@@ -47,6 +55,25 @@ const runtimesJSON = `{"runtimes":[
    {"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro","name":"iPhone 17 Pro","productFamily":"iPhone"},
    {"identifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13","name":"iPad Pro 13-inch","productFamily":"iPad"},
    {"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-11","name":"iPhone 11","productFamily":"iPhone"}]}]}`
+
+type fakeDevice struct{ udid, name, state string }
+
+func (s *simctlSim) device(udid string) *fakeDevice {
+	for _, d := range s.devices {
+		if d.udid == udid {
+			return d
+		}
+	}
+	return &fakeDevice{}
+}
+
+// last is the most recently created device.
+func (s *simctlSim) last() *fakeDevice {
+	if len(s.devices) == 0 {
+		return &fakeDevice{}
+	}
+	return s.devices[len(s.devices)-1]
+}
 
 func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 	s.mu.Lock()
@@ -65,31 +92,44 @@ func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 			for _, o := range s.orphans {
 				ds = append(ds, `{"udid":"`+o+`","name":"eve-j_old"}`)
 			}
-			if s.name != "" {
-				ds = append(ds, `{"udid":"`+simUDID+`","name":"`+s.name+`","state":"`+s.state+`"}`)
+			for _, d := range s.devices {
+				ds = append(ds, `{"udid":"`+d.udid+`","name":"`+d.name+`","state":"`+d.state+`"}`)
 			}
 			return `{"devices":{"iOS-26-5":[{"udid":"KEEP","name":"My iPhone","state":"Booted"}` + strings.Repeat(",", min(len(ds), 1)) + strings.Join(ds, ",") + `]}}`, 0, nil
 		case "create":
 			s.created = append(s.created, a[2]+" "+a[3]+" "+a[4])
-			s.name, s.state = a[2], "Shutdown"
+			udid := []string{simUDID, simUDID2}[len(s.devices)]
+			s.devices = append(s.devices, &fakeDevice{udid: udid, name: a[2], state: "Shutdown"})
 			if s.onCreate != nil {
 				s.onCreate()
 			}
-			return simUDID + "\n", 0, nil
+			return udid + "\n", 0, nil
 		case "boot", "bootstatus":
 			if s.onBoot != nil {
 				s.onBoot()
 			}
-			s.state = "Booted"
+			if a[1] == "boot" {
+				s.boots = append(s.boots, a[2])
+			}
+			s.device(a[2]).state = "Booted"
 			if s.bootFailure == a[1] {
 				return "boot failed", 1, nil
+			}
+		case "listapps":
+			return "{ ... }", 0, nil
+		case "uninstall":
+			s.uninstalled = append(s.uninstalled, a[2]+" "+a[3])
+		case "privacy", "keychain":
+			s.resets = append(s.resets, a[1]+" "+a[2])
+			if s.resetFailure {
+				return "unable to reset", 1, nil
 			}
 		case "shutdown":
 			s.shutdown = append(s.shutdown, a[2])
 			if s.shutdownFailure {
 				return "CoreSimulator busy", 1, nil
 			}
-			s.state = "Shutdown"
+			s.device(a[2]).state = "Shutdown"
 		case "delete", "erase":
 			panic("must never erase/delete Simulator data")
 		}
@@ -111,6 +151,8 @@ func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 			}
 		}
 		return s.testLog, s.testExit, nil
+	case c.Name == "/usr/bin/plutil":
+		return `{"ai.selfdeprecated.lineage":{"ApplicationType":"User"},"com.apple.Preferences":{"ApplicationType":"System"}}`, 0, nil
 	case c.Name == "/usr/bin/xcrun" && a[0] == "xcresulttool":
 		return s.summary, 0, nil
 	}
@@ -170,7 +212,7 @@ func TestCheckBuildsForTheSimulatorSignedAdHoc(t *testing.T) {
 	}
 }
 
-func TestCheckRunsTestsOnAFreshSimulator(t *testing.T) {
+func TestCheckRunsTestsOnANewWarmSimulator(t *testing.T) {
 	sim := &simctlSim{orphans: []string{"ORPHAN-1"}, summary: `{"result":"Passed","totalTestCount":75,"passedTests":74,"skippedTests":1,"failedTests":0,"testFailures":[]}`}
 	q, st, f, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
 	q.Exec(context.Background(), j)
@@ -182,16 +224,123 @@ func TestCheckRunsTestsOnAFreshSimulator(t *testing.T) {
 	if tests == nil || tests.Passed != 74 || tests.Skipped != 1 || tests.Total != 75 || tests.Simulator != "iPhone 17 Pro, iOS 26.5" {
 		t.Fatalf("tests: %+v", tests)
 	}
-	if len(sim.created) != 1 || !strings.HasPrefix(sim.created[0], "eve-"+j.ID+" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-26-5") {
+	if len(sim.created) != 1 || sim.created[0] != "eve-warm-"+j.ID+" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-26-5" {
 		t.Fatalf("created: %v", sim.created)
 	}
-	if !slices.Equal(sim.shutdown, []string{simUDID}) {
-		t.Fatalf("only the registered job Simulator may shut down: %v", sim.shutdown)
+	if len(sim.shutdown) != 0 || len(sim.resets) != 0 {
+		t.Fatalf("a new warm device stays booted and needs no reset: shutdown %v resets %v", sim.shutdown, sim.resets)
+	}
+	ds, _ := st.Simulators(context.Background())
+	if len(ds) != 1 || ds[0].Warm != "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-26-5" ||
+		ds[0].Uses != 1 || ds[0].Settled || !ds[0].ReleasedAt.IsZero() {
+		t.Fatalf("registry: %+v", ds)
 	}
 	c, _ := f.Find("xcodebuild test")
 	if !slices.Contains(c.Args, "platform=iOS Simulator,id="+simUDID) || !slices.Contains(c.Args, "CODE_SIGN_IDENTITY=-") ||
 		!strings.Contains(c.String(), "-collect-test-diagnostics never") {
 		t.Fatalf("test args: %v", c.Args)
+	}
+}
+
+// nextCheck queues another check of the same source.
+func nextCheck(t *testing.T, st *store.Store, j store.Job) store.Job {
+	t.Helper()
+	n, _, err := st.CreateJob(context.Background(), store.Job{App: j.App, Verb: j.Verb, Request: j.Request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func eventMessages(t *testing.T, st *store.Store, id string) []string {
+	t.Helper()
+	es, err := st.Events(context.Background(), id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range es {
+		out = append(out, e.Message)
+	}
+	return out
+}
+
+func TestCheckResetsAndReusesTheWarmSimulator(t *testing.T) {
+	sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
+	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+	q.Exec(context.Background(), j)
+	j2 := nextCheck(t, st, j)
+	q.Exec(context.Background(), j2)
+	got, _ := st.Get(context.Background(), j2.ID)
+	if got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if len(sim.created) != 1 || !slices.Equal(sim.boots, []string{simUDID}) || len(sim.shutdown) != 0 {
+		t.Fatalf("the second check must reuse the booted device: created %v boots %v shutdown %v", sim.created, sim.boots, sim.shutdown)
+	}
+	if !slices.Equal(sim.uninstalled, []string{simUDID + " ai.selfdeprecated.lineage"}) ||
+		!slices.Equal(sim.resets, []string{"privacy " + simUDID, "keychain " + simUDID}) {
+		t.Fatalf("reset: uninstalled %v resets %v", sim.uninstalled, sim.resets)
+	}
+	ds, _ := st.Simulators(context.Background())
+	if len(ds) != 1 || ds[0].Uses != 2 || ds[0].JobID != j2.ID {
+		t.Fatalf("registry: %+v", ds)
+	}
+	if len(sim.testArgs) != 2 || !slices.Contains(sim.testArgs[1], "platform=iOS Simulator,id="+simUDID) {
+		t.Fatalf("test runs: %v", sim.testArgs)
+	}
+	notes := strings.Join(eventMessages(t, st, j2.ID), "\n")
+	if !strings.Contains(notes, "reset the warm Simulator (check 2 on it)") {
+		t.Fatalf("events: %s", notes)
+	}
+}
+
+func TestCheckReplacesAWarmSimulatorItCannotReuse(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		spoil func(*simctlSim, *store.Store, store.Job)
+	}{
+		{"reset fails", func(s *simctlSim, _ *store.Store, _ store.Job) { s.resetFailure = true }},
+		{"renamed", func(s *simctlSim, _ *store.Store, _ store.Job) { s.devices[0].name = "My test phone" }},
+		{"worn", func(_ *simctlSim, st *store.Store, j store.Job) {
+			for range simulator.WarmUses - 1 {
+				_ = st.UseWarmSimulator(context.Background(), simUDID, j.ID, time.Now())
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
+			q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+			q.Exec(context.Background(), j)
+			c.spoil(sim, st, j)
+			j2 := nextCheck(t, st, j) // a new device needs no reset, so a failing reset only hits the old one
+			q.Exec(context.Background(), j2)
+			got, _ := st.Get(context.Background(), j2.ID)
+			if got.State != api.StateSucceeded || len(sim.created) != 2 || sim.last().udid != simUDID2 || sim.last().state != "Booted" {
+				t.Fatalf("%s %+v created %v", got.State, got.Result.Failure, sim.created)
+			}
+			ds, _ := st.Simulators(context.Background())
+			warm := 0
+			for _, d := range ds {
+				if d.Warm != "" {
+					warm++
+					if d.UDID != simUDID2 {
+						t.Fatalf("the replacement must be the warm device: %+v", ds)
+					}
+				} else if d.UDID != simUDID || d.ReleasedAt.IsZero() {
+					t.Fatalf("the old device must be released for cleanup: %+v", d)
+				}
+			}
+			if warm != 1 {
+				t.Fatalf("one warm device per device type and runtime: %+v", ds)
+			}
+			if c.name != "renamed" && !slices.Contains(sim.shutdown, simUDID) {
+				t.Fatalf("the old device must shut down: %v", sim.shutdown)
+			}
+			if c.name == "renamed" && len(sim.shutdown) != 0 {
+				t.Fatalf("a renamed device is no longer provably eve's: %v", sim.shutdown)
+			}
+		})
 	}
 }
 
@@ -215,8 +364,8 @@ func TestCheckReportsTheFirstFailingTests(t *testing.T) {
 	if got.Result.Tests == nil || got.Result.Tests.Failed != 2 || got.Result.Tests.Simulator != "iPhone 11, iOS 26.5" {
 		t.Fatalf("tests: %+v", got.Result.Tests)
 	}
-	if !slices.Contains(sim.shutdown, simUDID) {
-		t.Fatal("the Simulator must shut down after a failed run")
+	if len(sim.shutdown) != 0 {
+		t.Fatal("a failing test leaves the warm Simulator fine for the next check", sim.shutdown)
 	}
 }
 
@@ -228,8 +377,9 @@ func TestCheckTestsThatNeverRanAreClassifiedFromTheLog(t *testing.T) {
 	if got.State != api.StateFailed || got.Result.Failure == nil || got.Result.Failure.Class != "unknown" || got.Result.Tests != nil {
 		t.Fatalf("%s %+v", got.State, got.Result)
 	}
-	if !strings.Contains(got.Result.Failure.Log, "--phase test") || !slices.Contains(sim.shutdown, simUDID) {
-		t.Fatalf("%+v %v", got.Result.Failure, sim.shutdown)
+	ds, _ := st.Simulators(context.Background())
+	if !strings.Contains(got.Result.Failure.Log, "--phase test") || !slices.Contains(sim.shutdown, simUDID) || len(ds) != 1 || ds[0].Warm != "" {
+		t.Fatalf("a failure the code does not explain retires the warm device: %+v %v %+v", got.Result.Failure, sim.shutdown, ds)
 	}
 }
 
@@ -242,7 +392,7 @@ func TestCheckUnknownSimulatorIsReported(t *testing.T) {
 	}
 }
 
-func TestCheckRegistersLeaseBeforeBootAndDuringQuietTests(t *testing.T) {
+func TestCheckRegistersTheWarmSimulatorBeforeBoot(t *testing.T) {
 	sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
 	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
 	assertLeased := func() {
@@ -254,8 +404,8 @@ func TestCheckRegistersLeaseBeforeBootAndDuringQuietTests(t *testing.T) {
 	sim.onBoot, sim.onTest = assertLeased, assertLeased
 	q.Exec(context.Background(), j)
 	ds, _ := st.Simulators(context.Background())
-	if len(ds) != 1 || !ds[0].Settled {
-		t.Fatalf("cleanup not settled: %+v", ds)
+	if len(ds) != 1 || ds[0].Settled || ds[0].Warm == "" {
+		t.Fatalf("the warm device must stay registered and booted: %+v", ds)
 	}
 	got, _ := st.Get(context.Background(), j.ID)
 	if got.Pgid != 0 {
@@ -277,7 +427,7 @@ func TestCheckCleansUpAfterPartialBootFailure(t *testing.T) {
 	}
 }
 
-func TestCheckCleansUpWhenCancelledOrServerStops(t *testing.T) {
+func TestCheckKeepsTheWarmSimulatorWhenCancelledOrServerStops(t *testing.T) {
 	for _, byUser := range []bool{false, true} {
 		t.Run(map[bool]string{true: "user cancel", false: "server stop"}[byUser], func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -295,8 +445,9 @@ func TestCheckCleansUpWhenCancelledOrServerStops(t *testing.T) {
 			}
 			q.Exec(ctx, j)
 			got, _ := st.Get(context.Background(), j.ID)
-			if !slices.Equal(sim.shutdown, []string{simUDID}) {
-				t.Fatal("cancelled context prevented teardown", sim.shutdown)
+			ds, _ := st.Simulators(context.Background())
+			if len(sim.shutdown) != 0 || len(ds) != 1 || ds[0].Warm == "" {
+				t.Fatalf("the next check's reset deals with what a cancelled run left: shutdown %v %+v", sim.shutdown, ds)
 			}
 			if byUser && got.State != api.StateCancelled {
 				t.Fatal(got.State)
@@ -305,17 +456,6 @@ func TestCheckCleansUpWhenCancelledOrServerStops(t *testing.T) {
 				t.Fatal("server stop must leave job for recovery", got.State)
 			}
 		})
-	}
-}
-
-func TestCheckCleanupFailureIsReportedWithoutChangingTestOutcome(t *testing.T) {
-	sim := &simctlSim{shutdownFailure: true, summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
-	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
-	q.Exec(context.Background(), j)
-	got, _ := st.Get(context.Background(), j.ID)
-	ds, _ := st.Simulators(context.Background())
-	if got.State != api.StateSucceeded || len(got.Result.Notes) != 1 || got.Result.Notes[0].Kind != "simulator_cleanup" || len(ds) != 1 || ds[0].Settled || ds[0].ReleasedAt.IsZero() {
-		t.Fatalf("result=%+v registry=%+v", got.Result, ds)
 	}
 }
 
@@ -329,8 +469,8 @@ func TestCheckNeverBootsWhenOwnershipCannotBeRecorded(t *testing.T) {
 		t.Fatal("device booted without durable ownership")
 	}
 	ds, err := st.Simulators(context.Background())
-	if err != nil || len(ds) != 0 || sim.state != "Shutdown" || len(sim.shutdown) != 0 {
-		t.Fatalf("unregistered device must stay stopped: %+v %s %v", ds, sim.state, err)
+	if err != nil || len(ds) != 0 || sim.last().state != "Shutdown" || len(sim.shutdown) != 0 {
+		t.Fatalf("unregistered device must stay stopped: %+v %s %v", ds, sim.last().state, err)
 	}
 }
 
@@ -436,7 +576,7 @@ func TestCheckStopsAfterTheFirstFailingGroup(t *testing.T) {
 		!slices.Equal(tests.Groups, []string{"default"}) || !slices.Equal(tests.NotRun, []string{"perf", "ui"}) {
 		t.Fatalf("%s %+v %+v", got.State, got.Result.Failure, tests)
 	}
-	if len(sim.testArgs) != 1 || !slices.Contains(sim.shutdown, simUDID) {
+	if len(sim.testArgs) != 1 || len(sim.shutdown) != 0 {
 		t.Fatalf("later groups must not run: %d runs, shutdown %v", len(sim.testArgs), sim.shutdown)
 	}
 }

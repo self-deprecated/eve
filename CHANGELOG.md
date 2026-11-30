@@ -17,6 +17,14 @@
   `--no-reuse`, decide.
 - API level 3: this client refuses older servers. Update the build Mac first.
 
+### Warm Simulators
+- Checks share one booted Simulator per device type and runtime instead of creating one each.
+  Before each check eve uninstalls every app iOS did not ship and resets permissions and the
+  keychain. A new device's first-boot setup took four to five of Quartz's eight cores for about a
+  minute during every check's compile (load average 86). The device is replaced when it cannot
+  be reset, after 50 checks, after 6 h unused, or when a check fails for a reason other than a
+  compile error or failing tests. Failed checks no longer keep their device for borrowing.
+
 ### Simulator retention, tighter
 - A passed job's Simulator is deleted at the next sweep, and others after `deleteAfter`, now
   2h by default (was 12h). On Quartz, 12h kept 50 devices and 107 GB; with the disk at 7 GB

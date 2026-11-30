@@ -452,15 +452,29 @@ How it works, and why each part exists:
 
 Simulator build signed ad hoc (`CODE_SIGN_IDENTITY=-`, manual style, no team;
 `generic/platform=iOS Simulator`), plus the
-scheme's tests if `check.test: true`, on a **fresh** simulator per run (created, leased and
-shut down afterward, preserving apps and data). The result carries test counts and the first
+scheme's tests if `check.test: true`, on the **warm** Simulator for the device type and runtime:
+one booted device that checks share, reset between them rather than replaced (below). The result carries test counts and the first
 failing test's name and assertion, never the accessibility dump. Not `CODE_SIGNING_ALLOWED=NO`: unsigned apps lose
 their entitlements, so the Simulator keychain refuses them (Driver's `keychainRoundTrip` failed).
 Ad-hoc signing needs no account or keychain. Tests run with `-collect-test-diagnostics never`:
 otherwise any failing test makes xcodebuild sysdiagnose the Simulator for up to ten minutes
-(seen on Driver: 0.3 s of tests, 11 minutes of job). Simulators are named `eve-<job>`; exact UDID
-ownership is persisted before boot. Completion and failure release the lease and attempt bounded
-shutdown; the worker retries pending cleanup after a configurable idle period, with crash leases
+(seen on Driver: 0.3 s of tests, 11 minutes of job).
+
+Why warm: a new device reports booted after about 28 s, but iOS's first-boot setup then keeps
+four to five of the build Mac's eight cores busy for about a minute, during the check's
+compile (Quartz, 2026-11-30: load average 86, 3% idle). Before each check the warm device has
+every app iOS did not ship uninstalled, with its data, and its privacy permissions and keychain
+reset (`simctl uninstall`, `privacy reset all`, `keychain reset`); it is never erased, because
+erasing brings the first-boot setup back. A device that cannot be reused (not booted and not
+bootable, renamed, missing, failing its reset, borrowed, or after 50 checks) is retired and
+replaced. So is the device of a check that failed for a reason other than its code (anything but
+`build.*`, `tests.*` or `test.failed`), since the device may be at fault. A cancelled check
+keeps it: the next reset stops what it left running. After 6 h unused the device is retired.
+Retired devices join the per-job lifecycle: released, shut down, then deleted (operations).
+Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
+
+Simulators are named `eve-warm-<job that created it>`; exact UDID ownership is persisted before
+boot. The worker retries pending cleanup after a configurable idle period, with crash leases
 released only after job recovery. Names alone never establish ownership. Timed borrow leases
 (`renew --for`, capped by the server) support another workflow or a human; settled records never
 trigger another shutdown after an external boot.
@@ -1289,7 +1303,7 @@ largest single cut to both the queue and the run.
   DerivedData. `.xctestrun` paths use `__TESTROOT__`, so the copy runs in place of the original.
 - The job then parks in a new non-terminal state `built`. The worker takes `queued` jobs before
   `built` ones, so builds go first; a running test phase still holds the worker until it ends.
-- The test phase runs `xcodebuild test-without-building -xctestrun …` on a fresh Simulator, with
+- The test phase runs `xcodebuild test-without-building -xctestrun …` on the warm Simulator, with
   its own `-derivedDataPath` and the app's secret values loaded for log redaction. Simulator
   lifecycle, results and failure classes are today's §6.5.
 - `jobs/<id>/src` is kept until the test phase ends, because `#filePath` fixtures, snapshot

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -256,6 +257,66 @@ func (t Tools) DeleteSimulator(ctx context.Context, id string) error {
 		return fmt.Errorf("invalid Simulator UDID %q", id)
 	}
 	return t.simctl(ctx, nil, "delete", id)
+}
+
+// ResetSimulator readies a booted device for the next check without rebooting it: it
+// uninstalls every app iOS did not ship (with their data), then resets privacy permissions and
+// the keychain.
+func (t Tools) ResetSimulator(ctx context.Context, id string) error {
+	if !udid.MatchString(id) {
+		return fmt.Errorf("invalid Simulator UDID %q", id)
+	}
+	apps, err := t.userApps(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, app := range apps {
+		if err := t.simctl(ctx, nil, "uninstall", id, app); err != nil {
+			return err
+		}
+	}
+	if err := t.simctl(ctx, nil, "privacy", id, "reset", "all"); err != nil {
+		return err
+	}
+	return t.simctl(ctx, nil, "keychain", id, "reset")
+}
+
+// userApps lists the bundle ids of the apps installed on a booted device that iOS did not ship.
+func (t Tools) userApps(ctx context.Context, id string) ([]string, error) {
+	var list bytes.Buffer
+	if err := t.simctl(ctx, &list, "listapps", id); err != nil {
+		return nil, err
+	}
+	// listapps prints an old-style property list; plutil turns it into JSON.
+	var out, errOut bytes.Buffer
+	res, err := t.Runner.Run(ctx, run.Cmd{
+		Name: "/usr/bin/plutil", Args: []string{"-convert", "json", "-o", "-", "-"},
+		Env: t.Env, Stdin: &list, Stdout: &out, Stderr: &errOut, OnStart: t.OnStart,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("plutil exited %d: %s", res.ExitCode, strings.TrimSpace(lastLine(errOut.String())))
+	}
+	return parseUserApps(out.Bytes())
+}
+
+func parseUserApps(b []byte) ([]string, error) {
+	var apps map[string]struct {
+		ApplicationType string `json:"ApplicationType"`
+	}
+	if err := json.Unmarshal(b, &apps); err != nil {
+		return nil, fmt.Errorf("simctl listapps: %w", err)
+	}
+	var ids []string
+	for id, a := range apps {
+		if a.ApplicationType == "User" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 type SimDevice struct {
