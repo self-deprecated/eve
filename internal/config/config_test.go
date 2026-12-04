@@ -227,6 +227,57 @@ func TestSimulatorLifecycleConfiguration(t *testing.T) {
 	}
 }
 
+func TestSlotsAndPhoneHold(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		slots   int
+		hold    time.Duration
+		invalid bool
+	}{
+		{"", 2, 5 * time.Minute, false},
+		{"slots: 1\ndevice: {hold: 0s}\n", 1, 0, false},
+		{"slots: 3\ndevice: {hold: 10m}\n", 3, 10 * time.Minute, false},
+		{"slots: -1\n", 0, 0, true},
+		{"device: {hold: -1m}\n", 0, 0, true},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			s, err := LoadServer(writeFile(t, t.TempDir(), "server.yml", "team: T\napps: {}\n"+tc.body))
+			if tc.invalid {
+				if err == nil {
+					t.Fatal("invalid config accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.JobSlots() != tc.slots || s.Device.PhoneHold() != tc.hold {
+				t.Fatalf("slots %d hold %v", s.JobSlots(), s.Device.PhoneHold())
+			}
+		})
+	}
+}
+
+func TestRepoExecPhoneScripts(t *testing.T) {
+	e := RepoExec{Phone: []string{"ios/test-carplay.sh", "ios/carplay-hands.sh"}}
+	for _, c := range []struct {
+		command []string
+		want    bool
+	}{
+		{[]string{"bash", "ios/test-carplay.sh"}, true},
+		{[]string{"bash", "-c", "cd ios && bash ../ios/carplay-hands.sh osa 'x'"}, true},
+		{[]string{"bash", "ios/review-capture.sh", "dark"}, false},
+		{nil, false},
+	} {
+		if got := e.UsesPhone(c.command); got != c.want {
+			t.Errorf("%v: %v", c.command, got)
+		}
+	}
+	if (RepoExec{}).UsesPhone([]string{"bash", "ios/test-carplay.sh"}) {
+		t.Error("no phone scripts listed, yet one matched")
+	}
+}
+
 func TestSimulatorBorrowLeaseLimit(t *testing.T) {
 	for _, tc := range []struct {
 		setting string

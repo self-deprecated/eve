@@ -133,7 +133,7 @@ func AssertSystemRsync(env []string) error {
 func EnsureXcodegen(ctx context.Context, toolsDir, version, sha string) (string, error) {
 	dir := filepath.Join(toolsDir, "xcodegen-"+version)
 	bin := filepath.Join(dir, "xcodegen", "bin", "xcodegen")
-	if fi, err := os.Stat(bin); err == nil && fi.Mode()&0o111 != 0 {
+	if xcodegenInstalled(dir) {
 		return bin, nil
 	}
 	url := fmt.Sprintf("https://github.com/yonaskolb/XcodeGen/releases/download/%s/xcodegen.zip", version)
@@ -215,8 +215,21 @@ func unzip(data []byte, dest string) error {
 			return err
 		}
 	}
+	// Jobs run side by side, so another may have installed it meanwhile and be running it now:
+	// keep that copy rather than replace it under its feet.
+	if xcodegenInstalled(dest) {
+		return nil
+	}
 	_ = os.RemoveAll(dest)
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil && !xcodegenInstalled(dest) {
+		return err
+	}
+	return nil
+}
+
+func xcodegenInstalled(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "xcodegen", "bin", "xcodegen"))
+	return err == nil && fi.Mode()&0o111 != 0
 }
 
 // Generate runs XcodeGen in projectDir.

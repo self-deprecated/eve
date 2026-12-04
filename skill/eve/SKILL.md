@@ -54,7 +54,8 @@ group; add `--tests ui` (or `--tests all`) when your change needs the slower gro
 tests before you ship. `tests.groups` says which ran, and `tests.notRun` lists the groups skipped
 because an earlier one failed.
 
-Several agents can share one build Mac, and checks queue. Two things keep the queue short:
+Several agents share one build Mac. It runs a few jobs at once (server `slots`, default 2), and
+the rest queue. Two things keep the queue short:
 - A new check **supersedes** this checkout's older checks that are still queued: they end
   cancelled (exit 130) with `supersededBy: <newer job>`. If you were waiting on one, follow the
   newer job with `eve wait <newer job>` instead of resubmitting. `--no-supersede` keeps them.
@@ -106,6 +107,14 @@ entirely, so `--out docs/screenshots` refreshes `docs/screenshots/current/`. A f
 exits 1 with `failure.class: exec.failed` and the log's last lines; artifacts it wrote are kept.
 Simulator devices created by that command remain its script's responsibility: use explicit
 shutdown on completion/failure; Eve does not infer ownership from names or job completion.
+Another job's script may run beside yours, so a script makes its own Simulator and uses it by
+UDID, with its own ports and derived data: never `booted`, `shutdown all` or `erase all`.
+
+A command that uses the paired iPhone (CarPlay, on-device tests) needs `--phone`, unless the
+repo's eve.yml lists the script under `exec.phone`: only one job at a time gets the phone, and a
+phone job waits for it while others run. When your phone job ends, the phone stays yours for a
+few minutes (server `device.hold`, default 5m): submit your next phone step (another CarPlay
+check, a few clicks) within that and it goes before other checkouts'. Nothing to release.
 
 `eve apps --json` lists the `Verbs` each app allows, and `submit` refuses any other verb with
 exit 64 before uploading anything.

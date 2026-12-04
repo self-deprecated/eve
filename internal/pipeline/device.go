@@ -103,7 +103,7 @@ func (p *Device) build(jc *queue.JobCtx, ws *workspace, kept string) (string, er
 	}
 	spec := xcode.DeviceSpec{
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, Configuration: configuration,
-		DerivedData: filepath.Join(p.Config.DataDir, "derived", jc.Job.App, "device"), XCConfig: ws.xcconfig, Auth: auth,
+		DerivedData: jc.DerivedData(api.VerbDevice), XCConfig: ws.xcconfig, Auth: auth,
 	}
 	if err := jc.Enter(api.StateBuilding, "building "+configuration+" for the phone"); err != nil {
 		return "", err

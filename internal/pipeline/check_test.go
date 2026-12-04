@@ -295,6 +295,36 @@ func TestCheckResetsAndReusesTheWarmSimulator(t *testing.T) {
 	}
 }
 
+func TestCheckDoesNotShareAWarmSimulatorWithACheckStillRunning(t *testing.T) {
+	sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
+	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+	q.Exec(context.Background(), j)
+	// Another slot's check now has the warm device and is still running.
+	running := nextCheck(t, st, j)
+	if _, _, err := st.Transition(context.Background(), running.ID, store.Transition{To: api.StateTesting}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UseWarmSimulator(context.Background(), simUDID, running.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	j3 := nextCheck(t, st, j)
+	q.Exec(context.Background(), j3)
+	got, _ := st.Get(context.Background(), j3.ID)
+	if got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if len(sim.created) != 2 || len(sim.resets) != 0 || len(sim.shutdown) != 0 {
+		t.Fatalf("the check must get a warm device of its own: created %v resets %v shutdown %v", sim.created, sim.resets, sim.shutdown)
+	}
+	if len(sim.testArgs) != 2 || !slices.Contains(sim.testArgs[1], "platform=iOS Simulator,id="+simUDID2) {
+		t.Fatalf("test runs: %v", sim.testArgs)
+	}
+	ds, _ := st.Simulators(context.Background())
+	if len(ds) != 2 || ds[0].Warm == "" || ds[1].Warm == "" {
+		t.Fatalf("both stay warm for later checks: %+v", ds)
+	}
+}
+
 func TestCheckReplacesAWarmSimulatorItCannotReuse(t *testing.T) {
 	for _, c := range []struct {
 		name  string

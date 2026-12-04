@@ -771,3 +771,24 @@ func TestSweepKeepsABorrowedWarmDevice(t *testing.T) {
 		t.Fatalf("a borrowed warm device must not be retired: %v %+v", r.shutdowns, d)
 	}
 }
+
+func TestRetireLeavesAWarmDeviceAnotherCheckHasTaken(t *testing.T) {
+	r := newRig(t, true)
+	tools := xcode.Tools{Runner: r.fake}
+	// The failed check ended; before its deferred Retire ran, another slot's check took the device.
+	next, _, err := r.m.Store.CreateJob(context.Background(), store.Job{App: "test", Verb: api.VerbCheck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.Store.UseWarmSimulator(context.Background(), ownedID, next.ID, r.now); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Retire(context.Background(), tools, ownedID, r.job.ID)
+	if d := r.record(t); len(r.shutdowns) != 0 || d.Warm == "" || d.Settled {
+		t.Fatalf("the other check's device was retired under it: %v %+v", r.shutdowns, d)
+	}
+	r.m.Retire(context.Background(), tools, ownedID, next.ID)
+	if d := r.record(t); !slices.Equal(r.shutdowns, []string{ownedID}) || d.Warm != "" {
+		t.Fatalf("its own check's Retire must retire it: %v %+v", r.shutdowns, d)
+	}
+}

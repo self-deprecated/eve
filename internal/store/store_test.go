@@ -256,14 +256,14 @@ func TestTokens(t *testing.T) {
 	}
 }
 
-func TestUnfinishedAndNextQueued(t *testing.T) {
+func TestUnfinishedAndQueued(t *testing.T) {
 	s, ctx := open(t), context.Background()
 	a, _, _ := s.CreateJob(ctx, newJob("a", "1", ""))
 	time.Sleep(2 * time.Millisecond)
 	b, _, _ := s.CreateJob(ctx, newJob("b", "2", ""))
 	_, _ = s.Update(ctx, b.ID, func(j *Job) { j.Priority = 1 })
-	next, _ := s.NextQueued(ctx)
-	if next.ID != b.ID {
+	queued, _ := s.Queued(ctx)
+	if len(queued) != 2 || queued[0].ID != b.ID || queued[1].ID != a.ID {
 		t.Fatal("priority not honoured")
 	}
 	_, _, _ = s.Transition(ctx, a.ID, Transition{To: api.StateArchiving})

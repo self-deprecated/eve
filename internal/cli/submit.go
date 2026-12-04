@@ -25,6 +25,7 @@ type submitFlags struct {
 	notifyURLs, tests                          []string
 	release, wait                              bool
 	reuse, noReuse, noSupersede                bool
+	phone                                      bool
 	follow                                     waitFlags
 }
 
@@ -44,7 +45,10 @@ func submitCmd(env *Env) *cobra.Command {
 			"A check runs eve.yml's \"default\" test group, plus any named with --tests. A new check cancels\n" +
 			"this checkout's older checks that are still queued (--no-supersede keeps them), and joins a\n" +
 			"queued or running check of the same tree from another checkout instead of running it twice\n" +
-			"(check.reuse in eve.yml, --reuse and --no-reuse decide).",
+			"(check.reuse in eve.yml, --reuse and --no-reuse decide).\n\n" +
+			"Jobs run side by side, a few at a time. Only one job at a time uses the paired iPhone: device,\n" +
+			"and exec with --phone or a script eve.yml's exec.phone names. After one ends, the same checkout\n" +
+			"keeps the phone for a few minutes, so its next phone job goes before other checkouts'.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error { return runSubmit(cmd.Context(), env, f, args) },
 	}
@@ -64,6 +68,7 @@ func submitCmd(env *Env) *cobra.Command {
 	fl.BoolVar(&f.reuse, "reuse", false, "check: join another checkout's queued or running check of the same tree (overrides check.reuse)")
 	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued or running")
 	fl.BoolVar(&f.noSupersede, "no-supersede", false, "check: keep this checkout's older queued checks instead of cancelling them")
+	fl.BoolVar(&f.phone, "phone", false, "exec: the command uses the paired iPhone, so it waits for the phone and runs alone on it (eve.yml exec.phone does this for named scripts)")
 	f.follow.register(cmd)
 	return cmd
 }
@@ -169,6 +174,11 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 
 // checkOptions validates and fills in the check-only switches from the flags and eve.yml.
 func checkOptions(req *api.JobRequest, repo *config.Repo, f submitFlags) error {
+	if req.Verb == api.VerbExec {
+		req.Options.Phone = f.phone || repo.Exec.UsesPhone(req.Options.Command)
+	} else if f.phone {
+		return errors.New("--phone is for exec (device jobs always use the phone)")
+	}
 	if req.Verb != api.VerbCheck {
 		if len(f.tests) > 0 || f.reuse || f.noReuse || f.noSupersede {
 			return errors.New("--tests, --reuse, --no-reuse and --no-supersede are for check")

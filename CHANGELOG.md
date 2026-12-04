@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Jobs side by side; the phone one at a time
+- The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
+  in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
+  warm Simulator no running check has, so the warm pool grows to as many as run at once. Exec
+  scripts already make their own Simulators.
+- Only one job at a time uses the paired iPhone: `device`, and `exec` with `--phone` or naming a
+  script listed in eve.yml's `exec.phone` (CarPlay, on-device tests). A phone job waits for the
+  phone while others pass it. After one ends, the same checkout keeps the phone for
+  `device.hold` (default 5m), so its next phone job (another CarPlay step, a few clicks) goes
+  before other checkouts'; nothing to lock or release.
+- The server holds the host lock while any job runs and gives it up when idle, as before, so
+  `eve run` and the server never build at once. Simulator cleanup runs while slots are busy and
+  leaves running jobs' devices alone.
+
 ### Shorter check queues
 - `check.groups` in eve.yml splits a scheme's tests into groups. `default` runs on every check;
   the others run when asked: `eve submit check --tests ui` (or `all`). A group is a test plan

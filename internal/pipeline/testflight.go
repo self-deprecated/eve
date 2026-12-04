@@ -129,7 +129,7 @@ func (t *Testflight) archive(jc *queue.JobCtx, ws *workspace, appID, archive str
 	}
 	spec := xcode.ArchiveSpec{
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, ArchivePath: archive,
-		DerivedData: filepath.Join(t.Config.DataDir, "derived", jc.Job.App, "testflight"),
+		DerivedData: jc.DerivedData(api.VerbTestflight),
 		BuildNumber: number, XCConfig: ws.xcconfig, Auth: auth,
 	}
 	if err := t.logged(ws, "archive", api.StateArchiving, func(log io.Writer) error { return ws.tools.Archive(jc.Ctx, spec, log) }); err != nil {

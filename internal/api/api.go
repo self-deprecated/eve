@@ -326,6 +326,9 @@ type JobOptions struct {
 	NoReuse          bool     `json:"noReuse,omitempty"` // check: never join a running check of the same tree
 	// NoSupersede keeps this workspace's older queued checks instead of cancelling them.
 	NoSupersede bool `json:"noSupersede,omitempty"`
+	// Phone: exec uses the paired iPhone (CarPlay, on-device tests), so it runs alone on it, as a
+	// device job does (docs/design.md §5.6).
+	Phone bool `json:"phone,omitempty"`
 }
 
 // JobCreated is the response to POST /v1/jobs.

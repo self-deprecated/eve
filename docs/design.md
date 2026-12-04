@@ -302,9 +302,32 @@ drop, altool-style false result).
 
 ### 5.6 Concurrency
 
-One worker, one job at a time. Jobs in `processing`/`distributing` move to a watcher goroutine and
-release the worker. `eve run` (on Quartz) takes the same `eve.lock`, so a local run and the
-server never build at once.
+`slots` jobs run at once (server.yml, default 2; Quartz has 8 cores and 16 GB). The worker
+takes queued jobs in order (priority, then age) into free slots. Jobs in
+`processing`/`distributing` move to a watcher goroutine and free their slot. The server holds
+`eve.lock` while any job runs and gives it up when idle; `eve run` (on Quartz) takes the same
+lock, so a local run and the server never build at once.
+
+What jobs running at once must not share:
+
+- *Derived data.* Each slot has its own: `derived/<app>/<verb>` for the first,
+  `derived/<app>/<verb>-<n>` for the others, so each slot's next build of an app is still
+  incremental.
+- *Simulators.* A check takes a warm device (§6.5) that no unfinished job has; if every warm
+  device for its type and runtime is in use, it makes another, so the pool grows to as many
+  checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.
+  The Simulator sweep runs under the lifecycle lock while slots are busy; it leaves devices of
+  unfinished jobs alone and retires warm devices only after hours unused.
+- *The paired iPhone.* `device` jobs, and `exec` jobs marked `phone` (`--phone`, or eve.yml
+  `exec.phone` naming the script; the client decides, so an older server simply runs them one
+  at a time as before), take the phone as well as a slot, one at a time. A phone job that can't
+  have the phone is passed over, not waited on, so Simulator jobs behind it still start. When a
+  phone job ends, the phone stays with its checkout for `device.hold` (default 5 minutes): a
+  CarPlay session is several jobs (a check run, then clicks and screenshots), and another
+  checkout's job in between would break it. The hold lives in memory; a restart drops it.
+
+There is no lock to take or release: a job says what it needs, and the queue is the wait. An
+agent that dies mid-session costs other checkouts at most the hold.
 
 ## 6. Verbs and the pipeline
 
@@ -1322,7 +1345,9 @@ largest single cut to both the queue and the run.
   outcomes with `xcodebuild test`, and read the generated `.xctestrun` for absolute paths into
   DerivedData or `src` and for secret values.
 
-**Step 4: a concurrent test lane (only after measuring).** A second goroutine takes `built` jobs
+**Step 4: a concurrent test lane (only after measuring).** *Replaced by slots (§5.6, 4 December
+2026): whole jobs run side by side, with the phone one job at a time; the notes below are kept
+for the memory measurement it still calls for.* A second goroutine takes `built` jobs
 while the first takes `queued` ones, so a build no longer waits for a test phase. Before enabling
 it: run keysoutloud's UI tests beside a looping Driver build and compare duration and flakiness
 with an idle Mac, and watch memory (this Mac has run out of memory during a Simulator's first

@@ -44,7 +44,7 @@ in {
           apps.myapp = { bundleId = "com.example.myapp"; testflight.group = "Internal"; };
         }
       '';
-      description = "The rest of server.yml: team, asc, apps, sizeGuard, device, simulators, notify.";
+      description = "The rest of server.yml: team, asc, apps, sizeGuard, slots, device, simulators, notify.";
     };
     claudeSkill = lib.mkOption {
       type = lib.types.bool;

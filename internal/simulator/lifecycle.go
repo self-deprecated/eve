@@ -110,8 +110,9 @@ func (m *Manager) Release(ctx context.Context, tools xcode.Tools, id string) err
 // Sweep retries released leases, and releases crash leases only after queue recovery has
 // cleared their process group and requeued/finished the job. It then deletes settled devices
 // whose deleteAfter grace period has passed, and those of jobs that succeeded straight away:
-// nobody needs to inspect a passing run's device. The caller holds the host lock, so neither a
-// worker nor `eve run` can be actively using a device while this runs.
+// nobody needs to inspect a passing run's device. The caller holds the host lock, so `eve run`
+// is not running; the server's other slots may be, so a device whose job is unfinished and not
+// waiting in the queue is left alone, and a warm one in use is never retired.
 func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 	idle, keep := m.Settings.IdleAfter(), m.Settings.DeleteSettledAfter()
 	if idle <= 0 && keep <= 0 {

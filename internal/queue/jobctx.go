@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -17,7 +18,10 @@ type JobCtx struct {
 	Ctx context.Context
 	Job store.Job
 	Dir string // <dataDir>/jobs/<id>
-	q   *Queue
+	// Slot is the queue slot running the job (0 for `eve run`); jobs in different slots run at
+	// once, so a slot's build directories are its own.
+	Slot int
+	q    *Queue
 }
 
 func (q *Queue) newJobCtx(ctx context.Context, j store.Job) *JobCtx {
@@ -149,3 +153,14 @@ func (jc *JobCtx) failDetached(class, summary string) error {
 
 // NewJobCtx returns a job context outside the worker (watch loops in `eve run`, tests).
 func (q *Queue) NewJobCtx(ctx context.Context, j store.Job) *JobCtx { return q.newJobCtx(ctx, j) }
+
+// DerivedData is the derived data directory for this job's app and verb in this job's slot:
+// <dataDir>/derived/<app>/<verb>, with -2, -3 … for the other slots, so jobs running at once
+// never share one, and each slot's next build of the app reuses its own.
+func (jc *JobCtx) DerivedData(verb api.Verb) string {
+	dir := filepath.Join(jc.q.DataDir, "derived", jc.Job.App, string(verb))
+	if jc.Slot > 0 {
+		dir += "-" + strconv.Itoa(jc.Slot+1)
+	}
+	return dir
+}

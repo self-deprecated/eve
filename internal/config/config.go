@@ -33,6 +33,17 @@ type Server struct {
 	Notify     Notify            `yaml:"notify"`
 	Xcode      XcodeSettings     `yaml:"xcode"`
 	Simulators SimulatorSettings `yaml:"simulators"`
+	// Slots is how many jobs run at once (default 2). Each has its own derived data and Simulator;
+	// the paired iPhone is still one job at a time (docs/design.md §5.6).
+	Slots int `yaml:"slots"`
+}
+
+// JobSlots is how many jobs run at once.
+func (s *Server) JobSlots() int {
+	if s.Slots <= 0 {
+		return 2
+	}
+	return s.Slots
 }
 
 // SimulatorSettings applies only to devices created and recorded by this Eve installation.
@@ -136,6 +147,17 @@ type TestflightConfig struct {
 type DeviceDefaults struct {
 	Default string         `yaml:"default"`
 	Bridge  BridgeSettings `yaml:"bridge"`
+	// Hold keeps the phone for the checkout whose phone job just ended, so its next one (a CarPlay
+	// check, then a few clicks) goes before other checkouts'. nil: 5m; zero: no hold.
+	Hold *Duration `yaml:"hold"`
+}
+
+// PhoneHold is how long the phone stays with the checkout whose phone job just ended.
+func (d DeviceDefaults) PhoneHold() time.Duration {
+	if d.Hold == nil {
+		return 5 * time.Minute
+	}
+	return time.Duration(*d.Hold)
 }
 
 // BridgeSettings configures `eve bridge`, which reaches the phone over Tailscale while it is on
@@ -354,6 +376,12 @@ func (s *Server) Validate() error {
 	if s.Simulators.DeleteSettledAfter() < 0 {
 		errs = append(errs, errors.New("simulators.deleteAfter must be non-negative (0s keeps stopped devices)"))
 	}
+	if s.Slots < 0 {
+		errs = append(errs, errors.New("slots must be positive (1 runs one job at a time)"))
+	}
+	if s.Device.PhoneHold() < 0 {
+		errs = append(errs, errors.New("device.hold must be non-negative (0s gives the phone up as soon as a job ends)"))
+	}
 	if d := s.Simulators.ShutdownWithin(); d < time.Second || d > 2*time.Minute {
 		errs = append(errs, errors.New("simulators.shutdownTimeout must be between 1s and 2m"))
 	}
@@ -459,7 +487,27 @@ type Repo struct {
 	Pre     []string    `yaml:"pre"`
 	Check   RepoCheck   `yaml:"check"`
 	Device  RepoDevice  `yaml:"device"`
+	Exec    RepoExec    `yaml:"exec"`
 	Ignore  []string    `yaml:"ignore"`
+}
+
+// RepoExec configures the exec verb.
+type RepoExec struct {
+	// Phone lists repo scripts (paths as typed after `--`, e.g. ios/test-carplay.sh) that use the
+	// paired iPhone. An exec whose command names one runs alone on the phone, like --phone.
+	Phone []string `yaml:"phone"`
+}
+
+// UsesPhone reports whether command names one of the scripts in Phone.
+func (e RepoExec) UsesPhone(command []string) bool {
+	for _, arg := range command {
+		for _, p := range e.Phone {
+			if p != "" && strings.Contains(arg, p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RepoProject locates the Xcode project.

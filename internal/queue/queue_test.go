@@ -377,7 +377,7 @@ func TestRecoveryAndMaintenanceRespectLiveRunLock(t *testing.T) {
 		t.Fatal("recovery must wait for eve run", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if err := q.runNext(context.Background()); err != nil {
+	if err := q.fill(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if maintained || get(t, st, j.ID).State != api.StateArchiving {
@@ -435,8 +435,13 @@ func TestMaintenanceRunsUnderHostLockWithoutQueuedJobs(t *testing.T) {
 			t.Fatal("maintenance did not hold the host lock")
 		}
 	}
-	if err := q.runNext(context.Background()); !errors.Is(err, store.ErrNotFound) {
+	if err := q.fill(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if unlock, err := Lock(q.DataDir, false); err != nil {
+		t.Fatal("an idle server kept the host lock", err)
+	} else {
+		unlock()
 	}
 	if !called {
 		t.Fatal("idle server did not run maintenance")

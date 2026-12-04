@@ -83,6 +83,7 @@ func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog
 		api.VerbExec:       pipeline.NewExec(deps),
 	}
 	q := queue.New(st, cfg.DataDir, pipelines, sys.route, log)
+	q.Slots, q.PhoneHold = cfg.JobSlots(), cfg.Device.PhoneHold()
 	sys.Queue = q
 	lifecycle := &simulator.Manager{Store: st, DataDir: cfg.DataDir, Settings: cfg.Simulators}
 	var lastSweep time.Time

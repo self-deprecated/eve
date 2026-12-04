@@ -1,7 +1,7 @@
-// Package queue runs eve's jobs: one worker at a time under a host-wide lock, parked jobs
-// (processing, distributing) on watchers off the worker, cancellation, size-guard confirmation,
-// and restart recovery that kills orphaned process groups before anything resumes
-// (docs/design.md §4.1, §5.4–§5.6).
+// Package queue runs eve's jobs: a few at a time in slots, under a host-wide lock while any runs,
+// with the paired iPhone used by one job at a time; parked jobs (processing, distributing) on
+// watchers off the slots, cancellation, size-guard confirmation, and restart recovery that kills
+// orphaned process groups before anything resumes (docs/design.md §4.1, §5.4–§5.6).
 package queue
 
 import (
@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,15 +46,39 @@ type Queue struct {
 	AfterCommit func()
 	// OrphanGrace is how long orphaned process groups get after SIGINT on recovery.
 	OrphanGrace time.Duration
-	// Maintain runs under the host lock, after recovery and before the next job.
+	// Maintain runs under the host lock, after recovery and whenever a slot is free; jobs may be
+	// running meanwhile, so it must leave their Simulators alone.
 	Maintain func(context.Context)
+	// Slots is how many jobs run at once (at least one).
+	Slots int
+	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
+	// goes before other checkouts' (docs/design.md §5.6).
+	PhoneHold time.Duration
 
 	kick     chan struct{}
 	mu       sync.Mutex
 	running  map[string]*running // job id → cancel
 	watching map[string]bool
+	slots    []string // job id in each slot, "" when free
+	phone    phoneUse
 	// lastPrune is when the worker last applied the retention rules (prune.go).
 	lastPrune time.Time
+	// hostUnlock releases the host lock; only Run's goroutine touches it.
+	hostUnlock func()
+	jobs       sync.WaitGroup
+}
+
+// phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
+// ended, until a moment after.
+type phoneUse struct {
+	busy      bool
+	workspace string
+	until     time.Time
+}
+
+// UsesPhone reports whether j runs on the paired iPhone, which only one job at a time may do.
+func UsesPhone(j store.Job) bool {
+	return j.Verb == api.VerbDevice || j.Request.Options.Phone
 }
 
 type running struct {
@@ -87,8 +112,8 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 	}
 	return &Queue{
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
-		OrphanGrace: 20 * time.Second,
-		kick:        make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
+		OrphanGrace: 20 * time.Second, Slots: 1,
+		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
 	}
 }
 
@@ -100,7 +125,8 @@ func (q *Queue) Kick() {
 	}
 }
 
-// Run recovers unfinished jobs, then runs the worker until ctx ends.
+// Run recovers unfinished jobs, then starts queued jobs in free slots until ctx ends, and waits
+// for the running ones to return (a shutdown leaves them for restart recovery).
 func (q *Queue) Run(ctx context.Context) error {
 	if err := q.Recover(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -108,13 +134,17 @@ func (q *Queue) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("recovery: %w", err)
 	}
+	defer func() {
+		q.jobs.Wait()
+		q.releaseHost()
+	}()
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
 		q.startWatchers(ctx)
 		q.expireConfirmations(ctx)
 		q.prunePeriodically(ctx)
-		if err := q.runNext(ctx); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if err := q.fill(ctx); err != nil {
 			q.Log.Error("worker", "err", err)
 		}
 		select {
@@ -126,31 +156,138 @@ func (q *Queue) Run(ctx context.Context) error {
 	}
 }
 
-// runNext runs the next queued job to completion, holding the host lock.
-func (q *Queue) runNext(ctx context.Context) error {
-	unlock, err := Lock(q.DataDir, false)
-	if err != nil {
-		q.Log.Info("worker waiting for host lock", "err", err)
+// fill starts queued jobs in free slots, in queue order, skipping a phone job while the phone is
+// someone else's. It holds the host lock while any job runs, so `eve run` and the server never
+// build at once, and gives it up when the server is idle.
+func (q *Queue) fill(ctx context.Context) error {
+	defer func() {
+		if q.busy() == 0 {
+			q.releaseHost()
+		}
+	}()
+	if q.free() == 0 {
 		return nil
 	}
-	defer unlock()
+	if q.hostUnlock == nil {
+		unlock, err := Lock(q.DataDir, false)
+		if err != nil {
+			q.Log.Info("worker waiting for host lock", "err", err)
+			return nil
+		}
+		q.hostUnlock = unlock
+	}
 	if q.Maintain != nil {
 		q.Maintain(ctx)
 	}
-	j, err := q.Store.NextQueued(ctx)
+	queued, err := q.Store.Queued(ctx)
 	if err != nil {
 		return err
 	}
-	q.Exec(ctx, j)
-	q.Kick() // look for the next job straight away
+	for _, j := range queued {
+		if q.free() == 0 {
+			break
+		}
+		q.start(ctx, j)
+	}
 	return nil
 }
 
-// Exec runs one job synchronously on the calling goroutine (the worker, or `eve run`).
-func (q *Queue) Exec(ctx context.Context, j store.Job) {
+func (q *Queue) releaseHost() {
+	if q.hostUnlock != nil {
+		q.hostUnlock()
+		q.hostUnlock = nil
+	}
+}
+
+// slotsLocked sizes the slots on first use; the caller holds q.mu.
+func (q *Queue) slotsLocked() []string {
+	if q.slots == nil {
+		q.slots = make([]string, max(q.Slots, 1))
+	}
+	return q.slots
+}
+
+// free is the number of free slots.
+func (q *Queue) free() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, id := range q.slotsLocked() {
+		if id == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// busy is the number of running jobs.
+func (q *Queue) busy() int {
+	q.mu.Lock()
+	n := len(q.slotsLocked())
+	q.mu.Unlock()
+	return n - q.free()
+}
+
+// phoneFreeLocked reports whether a phone job from workspace may start; the caller holds q.mu.
+func (q *Queue) phoneFreeLocked(workspace string) bool {
+	p := q.phone
+	return !p.busy && (p.workspace == "" || p.workspace == workspace || !time.Now().Before(p.until))
+}
+
+// start runs j in a free slot on its own goroutine, unless it is already running, no slot is
+// free, or it needs the phone and the phone is someone else's. It reports whether j started.
+func (q *Queue) start(ctx context.Context, j store.Job) bool {
+	phone := UsesPhone(j)
+	q.mu.Lock()
+	slots := q.slotsLocked()
+	slot := slices.Index(slots, "")
+	if slot < 0 || slices.Contains(slots, j.ID) || (phone && !q.phoneFreeLocked(j.Workspace)) {
+		q.mu.Unlock()
+		return false
+	}
+	slots[slot] = j.ID
+	q.mu.Unlock()
+	// The list may be stale: the job may have run and ended since (only this goroutine starts
+	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled.
+	cur, err := q.Store.Get(ctx, j.ID)
+	q.mu.Lock()
+	if err != nil || cur.State != api.StateQueued {
+		slots[slot] = ""
+		q.mu.Unlock()
+		return false
+	}
+	if phone {
+		q.phone = phoneUse{busy: true}
+	}
+	q.mu.Unlock()
+	j = cur
+	q.jobs.Add(1)
+	go func() {
+		defer q.jobs.Done()
+		q.exec(ctx, j, slot)
+		q.mu.Lock()
+		q.slots[slot] = ""
+		if phone {
+			q.phone = phoneUse{}
+			if j.Workspace != "" && q.PhoneHold > 0 && ctx.Err() == nil {
+				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
+				time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
+			}
+		}
+		q.mu.Unlock()
+		q.Kick() // fill the slot straight away
+	}()
+	return true
+}
+
+// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0.
+func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
+
+func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
+	jc.Slot = slot
 	q.mu.Lock()
 	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
 	q.mu.Unlock()

@@ -88,6 +88,8 @@ func TestCheckOptions(t *testing.T) {
 		name    string
 		verb    api.Verb
 		check   config.RepoCheck
+		exec    config.RepoExec
+		command []string
 		f       submitFlags
 		want    api.JobOptions
 		wantErr string
@@ -103,9 +105,20 @@ func TestCheckOptions(t *testing.T) {
 		{name: "contradiction", verb: api.VerbCheck, f: submitFlags{reuse: true, noReuse: true}, wantErr: "contradict"},
 		{name: "unknown group", verb: api.VerbCheck, check: groups, f: submitFlags{tests: []string{"perf"}}, wantErr: `no test group "perf"`},
 		{name: "check only", verb: api.VerbTestflight, f: submitFlags{tests: []string{"ui"}}, wantErr: "are for check"},
+		{name: "--phone", verb: api.VerbExec, command: []string{"bash", "-c", "whoami"}, f: submitFlags{phone: true}, want: api.JobOptions{Phone: true}},
+		{
+			name: "eve.yml names a phone script", verb: api.VerbExec, command: []string{"bash", "ios/test-carplay.sh"},
+			exec: config.RepoExec{Phone: []string{"ios/test-carplay.sh"}}, want: api.JobOptions{Phone: true},
+		},
+		{
+			name: "a Simulator script", verb: api.VerbExec, command: []string{"bash", "ios/review-capture.sh", "dark"},
+			exec: config.RepoExec{Phone: []string{"ios/test-carplay.sh"}}, want: api.JobOptions{},
+		},
+		{name: "--phone is for exec", verb: api.VerbCheck, f: submitFlags{phone: true}, wantErr: "--phone is for exec"},
 	} {
-		req := api.JobRequest{Verb: c.verb}
-		err := checkOptions(&req, &config.Repo{Check: c.check}, c.f)
+		req := api.JobRequest{Verb: c.verb, Options: api.JobOptions{Command: c.command}}
+		err := checkOptions(&req, &config.Repo{Check: c.check, Exec: c.exec}, c.f)
+		req.Options.Command = nil
 		switch {
 		case c.wantErr != "":
 			if err == nil || !strings.Contains(err.Error(), c.wantErr) {

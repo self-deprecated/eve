@@ -324,16 +324,9 @@ func (s *Store) Supersedable(ctx context.Context, app, workspace, exceptID strin
 		app, string(api.VerbCheck), workspace, string(api.StateQueued), exceptID)
 }
 
-// NextQueued returns the queued job to run next (highest priority, then oldest), or ErrNotFound.
-func (s *Store) NextQueued(ctx context.Context) (Job, error) {
-	jobs, err := listJobs(ctx, s.db, `state = ? ORDER BY priority DESC, created_at ASC LIMIT 1`, string(api.StateQueued))
-	if err != nil {
-		return Job{}, err
-	}
-	if len(jobs) == 0 {
-		return Job{}, ErrNotFound
-	}
-	return jobs[0], nil
+// Queued returns the queued jobs in the order they should run: highest priority, then oldest.
+func (s *Store) Queued(ctx context.Context) ([]Job, error) {
+	return listJobs(ctx, s.db, `state = ? ORDER BY priority DESC, created_at ASC`, string(api.StateQueued))
 }
 
 // Unfinished returns every non-terminal job, oldest first (restart recovery).

@@ -41,7 +41,7 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 	}
 	spec := xcode.SimSpec{
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, XCConfig: ws.xcconfig,
-		DerivedData: filepath.Join(c.Config.DataDir, "derived", jc.Job.App, "check"),
+		DerivedData: jc.DerivedData(api.VerbCheck),
 	}
 	groups, err := ws.repo.Check.TestGroupNames(jc.Job.Request.Options.Tests)
 	if err != nil {
@@ -91,7 +91,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	// gets a new one rather than inherit it.
 	defer func() {
 		if f := jc.Job.Result.Failure; jc.Job.State.Terminal() && f != nil && !codeFailure(f.Class) {
-			lifecycle.Retire(jc.Ctx, ws.tools, id)
+			lifecycle.Retire(jc.Ctx, ws.tools, id, jc.Job.ID)
 		}
 	}()
 

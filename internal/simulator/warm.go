@@ -36,7 +36,7 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 	}
 	note = "booted a new Simulator"
 	for _, d := range ds {
-		if d.Warm != key || d.Settled || !d.DeletedAt.IsZero() {
+		if d.Warm != key || d.Settled || !d.DeletedAt.IsZero() || m.inUse(ctx, d, job) {
 			continue
 		}
 		if err := m.reuse(ctx, tools, d); err != nil {
@@ -67,6 +67,17 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 		return "", "", err
 	}
 	return id, note, nil
+}
+
+// inUse reports whether another unfinished job has warm device d: checks run side by side, each
+// on a warm device of its own, so the shared pool grows to as many as run at once. A job that was
+// requeued after a restart keeps its device, and gets it back when it runs.
+func (m *Manager) inUse(ctx context.Context, d store.Simulator, job string) bool {
+	if d.JobID == job {
+		return false
+	}
+	j, err := m.Store.Get(ctx, d.JobID)
+	return err == nil && !j.State.Terminal()
 }
 
 // reuse readies d for another check, or says why it cannot be.
@@ -104,9 +115,10 @@ func (m *Manager) reuse(ctx context.Context, tools xcode.Tools, d store.Simulato
 	return errors.New("device missing from inventory")
 }
 
-// Retire stops sharing a warm device after a check that may have left it broken: the next
-// check gets a new one.
-func (m *Manager) Retire(ctx context.Context, tools xcode.Tools, id string) {
+// Retire stops sharing a warm device after job's check may have left it broken: the next check
+// gets a new one. By the time it runs, another slot's check may already have taken the device
+// (job ended first); then it is that check's, and this leaves it alone.
+func (m *Manager) Retire(ctx context.Context, tools xcode.Tools, id, job string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.Settings.ShutdownWithin())
 	defer cancel()
 	unlock, err := m.lock(ctx, true)
@@ -119,7 +131,7 @@ func (m *Manager) Retire(ctx context.Context, tools xcode.Tools, id string) {
 		return
 	}
 	for _, d := range ds {
-		if d.UDID == id && d.Warm != "" {
+		if d.UDID == id && d.Warm != "" && d.JobID == job {
 			m.retire(ctx, tools, d)
 		}
 	}
@@ -138,8 +150,8 @@ func (m *Manager) retire(ctx context.Context, tools xcode.Tools, d store.Simulat
 	_ = m.shutdown(ctx, tools, d)
 }
 
-// sweepWarm retires a warm device nobody has used for WarmIdle. The caller holds the host lock
-// and the lifecycle lock, so no check is using it.
+// sweepWarm retires a warm device nobody has used for WarmIdle: far longer than any check runs,
+// so no check is using it.
 func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) {
 	if m.now().Sub(d.UsedAt) >= WarmIdle && !m.protected(d) {
 		m.retire(ctx, tools, d)
