@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Hung checks give their slot back
+- A check that builds and tests for more than an hour is stopped and fails with `check.timeout`,
+  as `exec` already did with `exec.timeout`. The Simulator it hung on isn't used again.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

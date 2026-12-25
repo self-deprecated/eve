@@ -489,6 +489,41 @@ func TestCheckKeepsTheWarmSimulatorWhenCancelledOrServerStops(t *testing.T) {
 	}
 }
 
+func TestCheckStopsAHungTestRunAndRetiresItsSimulator(t *testing.T) {
+	sim := &simctlSim{testExit: 65}
+	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+	check := q.Pipelines[api.VerbCheck].(*Check)
+	check.CheckTimeout = 50 * time.Millisecond
+	sim.onTest = func() { time.Sleep(2 * check.CheckTimeout) }
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	if got.State != api.StateFailed || got.Result.Failure == nil || got.Result.Failure.Class != "check.timeout" {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if ds, _ := st.Simulators(context.Background()); len(ds) != 1 || ds[0].Warm != "" {
+		t.Fatalf("the next check must not inherit the Simulator it hung on: %+v", ds)
+	}
+}
+
+func TestCheckStopsAHungBuild(t *testing.T) {
+	q, st, f, j := newCheckHarness(t, lineageYML, &simctlSim{})
+	check := q.Pipelines[api.VerbCheck].(*Check)
+	check.CheckTimeout = 50 * time.Millisecond
+	handle := f.Handler
+	f.Handler = func(c run.Cmd) (string, int, error) {
+		if c.Name == "/usr/bin/xcodebuild" && c.Args[0] == "build" {
+			time.Sleep(2 * check.CheckTimeout)
+			return "", 65, nil
+		}
+		return handle(c)
+	}
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	if got.State != api.StateFailed || got.Result.Failure == nil || got.Result.Failure.Class != "check.timeout" {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+}
+
 func TestCheckNeverBootsWhenOwnershipCannotBeRecorded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
