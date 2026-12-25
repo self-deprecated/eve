@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,6 +18,7 @@ const (
 	SourceRetention  = 7 * 24 * time.Hour  // uploads no unfinished job needs
 	manifestFile     = "bundle-manifest.json.zst"
 	pruneEvery       = time.Hour
+	pruneBatch       = 200 // jobs looked up per query, so API requests get the database in between
 	sourceUploadExt  = ".tar.zst"
 	jobsDir, srcsDir = "jobs", "sources"
 )
@@ -30,50 +32,34 @@ type PruneStats struct {
 	Bytes                     int64
 }
 
-// Prune applies the retention rules as of now.
+// Prune applies the retention rules as of now. Job rows are kept forever, so it starts from the
+// directories that exist and looks up only their jobs; a directory without a job is left alone.
+// It runs beside jobs and submits, and stops between removals when ctx ends.
 func (q *Queue) Prune(ctx context.Context, now time.Time) (PruneStats, error) {
 	var st PruneStats
-	baselines, err := q.Store.BaselineJobs(ctx)
-	if err != nil {
-		return st, err
-	}
-	old, err := q.Store.FinishedBefore(ctx, now.Add(-SlimAfter))
-	if err != nil {
-		return st, err
-	}
-	for _, j := range old {
-		dir := filepath.Join(q.DataDir, jobsDir, j.ID)
-		entries, err := os.ReadDir(dir)
+	dirs, _ := os.ReadDir(filepath.Join(q.DataDir, jobsDir))
+	for batch := range slices.Chunk(dirs, pruneBatch) {
+		ids := make([]string, len(batch))
+		for i, d := range batch {
+			ids[i] = d.Name()
+		}
+		finished, err := q.Store.FinishedAt(ctx, ids)
 		if err != nil {
-			continue // already gone
+			return st, err
 		}
-		remove := func(name string) {
-			p := filepath.Join(dir, name)
-			st.Bytes += size(p)
-			_ = os.RemoveAll(p)
+		baselines, err := q.Store.BaselineJobs(ctx)
+		if err != nil {
+			return st, err
 		}
-		switch {
-		case now.Sub(j.FinishedAt) < DeleteAfter:
-			slimmed := false
-			for _, e := range entries {
-				if !keptWhenSlim[e.Name()] {
-					remove(e.Name())
-					slimmed = true
-				}
+		for _, id := range ids {
+			at, ok := finished[id]
+			if !ok || now.Sub(at) <= SlimAfter {
+				continue
 			}
-			if slimmed {
-				st.Slimmed++
+			if err := ctx.Err(); err != nil {
+				return st, err
 			}
-		case baselines[j.ID]:
-			for _, e := range entries {
-				if e.Name() != manifestFile {
-					remove(e.Name())
-				}
-			}
-		default:
-			st.Bytes += size(dir)
-			_ = os.RemoveAll(dir)
-			st.Deleted++
+			q.pruneJob(ctx, id, now.Sub(at) >= DeleteAfter, baselines[id], &st)
 		}
 	}
 	unfinished, err := q.Store.Unfinished(ctx)
@@ -99,15 +85,44 @@ func (q *Queue) Prune(ctx context.Context, now time.Time) (PruneStats, error) {
 	return st, nil
 }
 
-// prunePeriodically runs Prune at most once per pruneEvery.
-func (q *Queue) prunePeriodically(ctx context.Context) {
-	now := time.Now()
-	if now.Sub(q.lastPrune) < pruneEvery {
+// pruneJob slims a finished job's directory, or deletes it when expired (a baseline's down to its
+// manifest).
+func (q *Queue) pruneJob(ctx context.Context, id string, expired, baseline bool, st *PruneStats) {
+	dir := filepath.Join(q.DataDir, jobsDir, id)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return // already gone
+	}
+	if expired && !baseline {
+		st.Bytes += size(dir)
+		_ = os.RemoveAll(dir)
+		st.Deleted++
 		return
 	}
-	q.lastPrune = now
-	st, err := q.Prune(ctx, now)
+	slimmed := false
+	for _, e := range entries {
+		keep := keptWhenSlim[e.Name()]
+		if expired {
+			keep = e.Name() == manifestFile
+		}
+		if keep || ctx.Err() != nil {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		st.Bytes += size(p)
+		_ = os.RemoveAll(p)
+		slimmed = true
+	}
+	if slimmed && !expired {
+		st.Slimmed++
+	}
+}
+
+// pruneAndLog runs Prune for the worker.
+func (q *Queue) pruneAndLog(ctx context.Context) {
+	st, err := q.Prune(ctx, time.Now())
 	switch {
+	case err != nil && ctx.Err() != nil: // shutting down
 	case err != nil:
 		q.Log.Warn("prune", "err", err)
 	case st.Slimmed+st.Deleted+st.Sources > 0:

@@ -334,9 +334,39 @@ func (s *Store) Unfinished(ctx context.Context) ([]Job, error) {
 	return listJobs(ctx, s.db, `state NOT IN (`+terminalList+`) ORDER BY created_at ASC`)
 }
 
-// FinishedBefore returns terminal jobs that finished before t, oldest first.
-func (s *Store) FinishedBefore(ctx context.Context, t time.Time) ([]Job, error) {
-	return listJobs(ctx, s.db, `state IN (`+terminalList+`) AND finished_at > 0 AND finished_at < ? ORDER BY finished_at ASC`, ms(t))
+// HasQueued reports whether any job is queued.
+func (s *Store) HasQueued(ctx context.Context) (bool, error) {
+	var has bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE state = ?)`, string(api.StateQueued)).Scan(&has)
+	return has, err
+}
+
+// FinishedAt returns when each of the jobs ids finished, leaving out unfinished and unknown ones.
+func (s *Store) FinishedAt(ctx context.Context, ids []string) (map[string]time.Time, error) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	// The state is checked here, not in SQL: SQLite would walk every finished job by its index.
+	rows, err := s.db.QueryContext(ctx, `SELECT id, state, finished_at FROM jobs WHERE id IN (`+in+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var state api.State
+		var at int64
+		if err := rows.Scan(&id, &state, &at); err != nil {
+			return nil, err
+		}
+		if state.Terminal() && at > 0 {
+			out[id] = fromMS(at)
+		}
+	}
+	return out, rows.Err()
 }
 
 // BaselineJobs returns the ids of the jobs whose bundle manifests are an app's size baseline.

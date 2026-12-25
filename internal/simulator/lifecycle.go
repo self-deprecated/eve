@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -33,13 +34,19 @@ func (m *Manager) now() time.Time {
 	return time.Now()
 }
 
+// waiting counts this process's callers waiting for the lifecycle lock: checks that want a
+// device, mostly. A sweep that sees one stops after the device it is on.
+var waiting atomic.Int32
+
 func (m *Manager) lock(ctx context.Context, wait bool) (func(), error) {
 	f, err := os.OpenFile(filepath.Join(m.DataDir, "simulators.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if wait {
+		waiting.Add(1)
 		err = flock.LockContext(ctx, f)
+		waiting.Add(-1)
 	} else {
 		err = flock.Lock(f, false)
 	}
@@ -112,7 +119,9 @@ func (m *Manager) Release(ctx context.Context, tools xcode.Tools, id string) err
 // whose deleteAfter grace period has passed, and those of jobs that succeeded straight away:
 // nobody needs to inspect a passing run's device. The caller holds the host lock, so `eve run`
 // is not running; the server's other slots may be, so a device whose job is unfinished and not
-// waiting in the queue is left alone, and a warm one in use is never retired.
+// waiting in the queue is left alone, and a warm one in use is never retired. Jobs may also start
+// during a sweep: a check waits for the lifecycle lock before it picks a device, and the sweep
+// lets it in after the device it is on, leaving the rest to the next sweep.
 func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 	idle, keep := m.Settings.IdleAfter(), m.Settings.DeleteSettledAfter()
 	if idle <= 0 && keep <= 0 {
@@ -135,15 +144,19 @@ func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 	}
 	var errs []error
 	var inventory []xcode.SimDevice // fetched once, only when a settled device is due
+	acted := false                  // each sweep handles at least one device, however busy the server
 	for _, d := range ds {
 		if ctx.Err() != nil {
 			return errors.Join(append(errs, ctx.Err())...)
+		}
+		if acted && waiting.Load() > 0 {
+			break
 		}
 		if !d.DeletedAt.IsZero() {
 			continue
 		}
 		if d.Warm != "" {
-			m.sweepWarm(ctx, tools, d)
+			acted = m.sweepWarm(ctx, tools, d) || acted
 			continue
 		}
 		if d.Settled {
@@ -163,6 +176,7 @@ func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 					return errors.Join(append(errs, fmt.Errorf("simulator inventory: %w", err))...)
 				}
 			}
+			acted = true
 			if err := m.delete(ctx, tools, d, inventory); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", d.UDID, err))
 			}
@@ -194,6 +208,7 @@ func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 		if m.now().Sub(d.ReleasedAt) < idle {
 			continue
 		}
+		acted = true
 		attempt, cancel := context.WithTimeout(ctx, m.Settings.ShutdownWithin())
 		err := m.shutdown(attempt, tools, d)
 		cancel()

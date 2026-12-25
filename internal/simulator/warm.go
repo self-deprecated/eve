@@ -151,9 +151,11 @@ func (m *Manager) retire(ctx context.Context, tools xcode.Tools, d store.Simulat
 }
 
 // sweepWarm retires a warm device nobody has used for WarmIdle: far longer than any check runs,
-// so no check is using it.
-func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) {
-	if m.now().Sub(d.UsedAt) >= WarmIdle && !m.protected(d) {
-		m.retire(ctx, tools, d)
+// so no check is using it. It reports whether it did.
+func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) bool {
+	if m.now().Sub(d.UsedAt) < WarmIdle || m.protected(d) {
+		return false
 	}
+	m.retire(ctx, tools, d)
+	return true
 }

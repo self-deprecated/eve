@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -790,5 +791,91 @@ func TestRetireLeavesAWarmDeviceAnotherCheckHasTaken(t *testing.T) {
 	r.m.Retire(context.Background(), tools, ownedID, next.ID)
 	if d := r.record(t); !slices.Equal(r.shutdowns, []string{ownedID}) || d.Warm != "" {
 		t.Fatalf("its own check's Retire must retire it: %v %+v", r.shutdowns, d)
+	}
+}
+
+// A check that starts during a sweep gets its warm device after the device the sweep is on, not
+// after all of them; the next sweep does the rest.
+func TestSweepLetsAWaitingCheckInBetweenDevices(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	warm := "3A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"
+	devices := map[string]xcode.SimDevice{warm: {UDID: warm, Name: "eve-warm-x", State: "Booted"}}
+	if err := r.m.Store.RegisterWarmSimulator(ctx, warm, "eve-warm-x", r.job.ID, "iPhone iOS", r.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.m.Store.Transition(ctx, r.job.ID, store.Transition{To: api.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	// The rig's own device, and two more, are settled and due for deletion.
+	due := []string{ownedID, "4A8D25F8-B2D2-4E62-9CCE-A0A0C764B856", "5A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"}
+	for i, id := range due {
+		name := r.device.Name
+		if i > 0 {
+			name = "eve-due-" + id
+			if err := r.m.Store.RegisterSimulator(ctx, id, name, r.job.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		devices[id] = xcode.SimDevice{UDID: id, Name: name, State: "Shutdown"}
+		if err := r.m.Store.ReleaseSimulator(ctx, id, r.now); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.Store.SimulatorCleanup(ctx, id, true, "", r.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check, _, err := r.m.Store.CreateJob(ctx, store.Job{App: "test", Verb: api.VerbCheck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	deletes := 0
+	got := make(chan string, 1)
+	r.tools = xcode.Tools{Runner: &run.Fake{Handler: func(c run.Cmd) (string, int, error) {
+		if c.Name == "/usr/bin/plutil" {
+			return `{}`, 0, nil
+		}
+		switch c.Args[1] {
+		case "list":
+			mu.Lock()
+			defer mu.Unlock()
+			var ds []xcode.SimDevice
+			for _, d := range devices {
+				ds = append(ds, d)
+			}
+			b, _ := json.Marshal(map[string]any{"devices": map[string]any{"iOS": ds}})
+			return string(b), 0, nil
+		case "delete":
+			mu.Lock()
+			deletes++
+			first := deletes == 1
+			delete(devices, c.Args[2])
+			mu.Unlock()
+			if first { // a check starts now, and waits for the lock before the delete ends
+				go func() {
+					id, _, err := r.m.Warm(ctx, r.tools, "iPhone", "iOS", check.ID)
+					if err != nil {
+						t.Error(err)
+					}
+					got <- id
+				}()
+				for end := time.Now().Add(5 * time.Second); waiting.Load() == 0 && time.Now().Before(end); {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}
+		return "", 0, nil
+	}}}
+	r.sweep(t)
+	if id := <-got; id != warm {
+		t.Fatalf("the check got %s, want the warm device", id)
+	}
+	if deletes != 1 {
+		t.Fatalf("the sweep deleted %d devices while a check waited, want 1", deletes)
+	}
+	r.sweep(t)
+	if _, kept := devices[warm]; deletes != len(due) || !kept {
+		t.Fatalf("after the next sweep: %d deletes, devices %v", deletes, devices)
 	}
 }

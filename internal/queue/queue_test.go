@@ -432,11 +432,14 @@ func TestMaintenanceRunsUnderHostLockWithoutQueuedJobs(t *testing.T) {
 		called = true
 		if unlock, err := Lock(q.DataDir, false); err == nil {
 			unlock()
-			t.Fatal("maintenance did not hold the host lock")
+			t.Error("maintenance did not hold the host lock")
 		}
 	}
-	if err := q.fill(context.Background()); err != nil {
-		t.Fatal(err)
+	for range 2 { // the second gives the lock up, once maintenance has ended
+		if err := q.fill(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		q.jobs.Wait()
 	}
 	if unlock, err := Lock(q.DataDir, false); err != nil {
 		t.Fatal("an idle server kept the host lock", err)
