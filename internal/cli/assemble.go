@@ -495,8 +495,22 @@ func (classifierAdapter) IsDuplicateUpload(log []byte) bool { return classify.Is
 
 type outboxAdapter struct{ st *store.Store }
 
-func (o outboxAdapter) Due(ctx context.Context, now time.Time, limit int) ([]notify.Delivery, error) {
-	rows, err := o.st.OutboxDue(ctx, now, limit)
+func (o outboxAdapter) Pending(ctx context.Context) ([]notify.Pending, error) {
+	targets, err := o.st.OutboxPending(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]notify.Pending, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, notify.Pending{
+			Target: notify.Target{Kind: t.Kind, Address: t.Address}, NextAt: t.NextAt, Attempts: t.Attempts,
+		})
+	}
+	return out, nil
+}
+
+func (o outboxAdapter) Due(ctx context.Context, t notify.Target, now time.Time, limit int) ([]notify.Delivery, error) {
+	rows, err := o.st.OutboxDue(ctx, t.Kind, t.Address, now, limit)
 	if err != nil {
 		return nil, err
 	}

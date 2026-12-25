@@ -48,12 +48,33 @@ func (o *fakeOutbox) get(id int64) fakeRow {
 	return *o.rows[id-1]
 }
 
-func (o *fakeOutbox) Due(_ context.Context, now time.Time, limit int) ([]Delivery, error) {
+func (o *fakeOutbox) Pending(context.Context) ([]Pending, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []Pending
+	for _, r := range o.rows {
+		if r.delivered || r.exhausted {
+			continue
+		}
+		i := slices.IndexFunc(out, func(p Pending) bool { return p.Target == r.Target })
+		if i < 0 {
+			out = append(out, Pending{r.Target, r.next, r.Attempts})
+			continue
+		}
+		if r.next.Before(out[i].NextAt) {
+			out[i].NextAt = r.next
+		}
+		out[i].Attempts = max(out[i].Attempts, r.Attempts)
+	}
+	return out, nil
+}
+
+func (o *fakeOutbox) Due(_ context.Context, t Target, now time.Time, limit int) ([]Delivery, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	var out []Delivery
 	for _, r := range o.rows {
-		if !r.delivered && !r.exhausted && !r.next.After(now) && len(out) < limit {
+		if r.Target == t && !r.delivered && !r.exhausted && !r.next.After(now) && len(out) < limit {
 			out = append(out, r.Delivery)
 		}
 	}
