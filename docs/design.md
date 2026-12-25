@@ -690,6 +690,9 @@ eve.yml always builds them all.
 runs on every check and named groups on request (`--tests`), each as its own `xcodebuild test`
 on the same Simulator, stopping after the first group that fails (§21.3 step 1).
 
+A check may build and test for an hour (`check.timeout`), as `exec` may. A hung `xcodebuild` is
+stopped there and its Simulator retired, so it can't keep a slot (one held it for 50 hours).
+
 ### 6.6 `exec`
 
 `eve submit exec -- <command…>` runs a repo command in the job workspace (from the repository

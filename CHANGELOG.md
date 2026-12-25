@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Hung checks give their slot back
+- A check that builds and tests for more than an hour is stopped and fails with `check.timeout`,
+  as `exec` already did with `exec.timeout`. The Simulator it hung on isn't used again.
+
 ### A Simulator ready before the check needs it
 - An idle server boots the Simulator the next check will want, or replaces one used for 50
   checks, instead of leaving that to the check. It does so only if a check used one within
