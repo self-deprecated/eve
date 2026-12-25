@@ -270,12 +270,7 @@ func logsCmd(env *Env) *cobra.Command {
 					return fmt.Errorf("job %s has no logs yet", args[0])
 				}
 			}
-			s, err := c.Log(cmd.Context(), args[0], phase, errorsOnly, tail)
-			if err != nil {
-				return err
-			}
-			_, _ = fmt.Fprint(env.Out, s)
-			return nil
+			return c.Log(cmd.Context(), env.Out, args[0], phase, errorsOnly, tail)
 		},
 	}
 	cmd.Flags().StringVar(&phase, "phase", "", "phase log to print (archiving, delivering, …)")
