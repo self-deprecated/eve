@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os/signal"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -143,6 +147,81 @@ func shortErr(err error) string {
 	return s
 }
 
+// pendingItem is one line of `eve pending`.
+type pendingItem struct {
+	Entry  ledger.Entry `json:"entry"`
+	Result *api.Result  `json:"result,omitempty"`
+	Error  string       `json:"error,omitempty"`
+	gone   bool         // the server doesn't know the job
+}
+
+// seen is what showing the item to someone settles in the ledger.
+func (it pendingItem) seen() ledger.Seen {
+	s := ledger.Seen{Server: it.Entry.Server, ID: it.Entry.ID}
+	switch {
+	case it.gone:
+		s.Note = it.Error
+	case it.Result != nil:
+		s.ID, s.Outcome = it.Result.ID, it.Result.Outcome
+	}
+	return s
+}
+
+// pendingRequests is how many jobs `eve pending` asks the server about at once.
+const pendingRequests = 8
+
+// fetchPending fills in the items' results. One failed request leaves the others alone, but
+// after pendingRequests failures in a row without an answer the server counts as unreachable and
+// the remaining items get that error, so a dead server costs one timeout, not one per job.
+func fetchPending(ctx context.Context, c *client.Client, items []*pendingItem) {
+	ctx, giveUp := context.WithCancelCause(ctx)
+	defer giveUp(nil)
+	if t, ok := http.DefaultTransport.(*http.Transport); ok && c.HTTP.Transport == nil {
+		t = t.Clone()
+		t.MaxIdleConnsPerHost = pendingRequests // the default, 2, would redial for most requests
+		defer t.CloseIdleConnections()
+		cc, hc := *c, *c.HTTP
+		hc.Transport, cc.HTTP = t, &hc
+		c = &cc
+	}
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		failed int // in a row
+	)
+	slots := make(chan struct{}, pendingRequests)
+	for _, it := range items {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			r, err := c.Job(ctx, it.Entry.ID)
+			var apiErr *client.APIError
+			var unreachable *client.ErrUnreachable
+			mu.Lock()
+			switch {
+			case errors.Is(err, context.Canceled):
+				err = context.Cause(ctx) // why we gave up, or still Canceled after Ctrl-C
+			case errors.As(err, &unreachable) || errors.Is(err, context.DeadlineExceeded):
+				if failed++; failed == pendingRequests {
+					giveUp(err)
+				}
+			default:
+				failed = 0
+			}
+			mu.Unlock()
+			switch {
+			case err == nil:
+				it.Result = &r
+			case errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound:
+				it.Error, it.gone = "unknown to "+it.Entry.Server+" (pruned?)", true
+			default:
+				it.Error = err.Error()
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func pendingCmd(env *Env) *cobra.Command {
 	var peek bool
 	cmd := &cobra.Command{
@@ -158,14 +237,10 @@ func pendingCmd(env *Env) *cobra.Command {
 				return err
 			}
 			c, cerr := env.client()
-			type item struct {
-				Entry  ledger.Entry `json:"entry"`
-				Result *api.Result  `json:"result,omitempty"`
-				Error  string       `json:"error,omitempty"`
-			}
-			var items []item
+			items := make([]*pendingItem, 0, len(entries))
+			var ask []*pendingItem
 			for _, e := range entries {
-				it := item{Entry: e}
+				it := &pendingItem{Entry: e}
 				switch {
 				case e.ID == "":
 					it.Error = fmt.Sprintf("the server never confirmed this submission; rerun the same submit with --idempotency-key %s", e.Key)
@@ -174,56 +249,46 @@ func pendingCmd(env *Env) *cobra.Command {
 				case e.Server != c.BaseURL:
 					it.Error = "submitted to " + e.Server + ", not the current server; log in there to check it"
 				default:
-					r, err := c.Job(cmd.Context(), e.ID)
-					var apiErr *client.APIError
-					switch {
-					case errors.As(err, &apiErr) && apiErr.Status == 404:
-						it.Error = "unknown to " + e.Server + " (pruned?)"
-						if !peek {
-							_ = lg.Drop(e.Server, e.ID, it.Error)
-						}
-					case err != nil:
-						it.Error = err.Error()
-					default:
-						it.Result = &r
-					}
+					ask = append(ask, it)
 				}
 				items = append(items, it)
 			}
-			collect := func(it item) {
-				if !peek && it.Result != nil {
-					_ = lg.Collect(it.Entry.Server, it.Result.ID, it.Result.Outcome)
-				}
+			if len(ask) > 0 {
+				fetchPending(cmd.Context(), c, ask)
 			}
+			// A closed stdout (`eve pending | head`) must fail the write, not kill eve before it
+			// has marked what was shown.
+			signal.Ignore(syscall.SIGPIPE)
+			defer signal.Reset(syscall.SIGPIPE)
+			var shown []ledger.Seen
 			if env.JSON {
-				if items == nil {
-					items = []item{}
-				}
 				if err := env.printJSON(items); err != nil {
 					return err
 				}
 				for _, it := range items {
-					collect(it)
+					shown = append(shown, it.seen())
 				}
-				return nil
-			}
-			if len(items) == 0 {
-				_, _ = fmt.Fprintln(env.Out, "nothing pending")
-				return nil
-			}
-			for _, it := range items {
-				var line string
-				if it.Result != nil {
-					line = pendingLine(*it.Result)
-				} else {
-					line = fmt.Sprintf("%s  %s %s  ? %s\n", orKey(it.Entry), it.Entry.Verb, it.Entry.App, it.Error)
+			} else {
+				if len(items) == 0 {
+					_, _ = fmt.Fprintln(env.Out, "nothing pending")
 				}
-				if _, err := fmt.Fprint(env.Out, line); err != nil {
-					return err
+				for _, it := range items {
+					var line string
+					if it.Result != nil {
+						line = pendingLine(*it.Result)
+					} else {
+						line = fmt.Sprintf("%s  %s %s  ? %s\n", orKey(it.Entry), it.Entry.Verb, it.Entry.App, it.Error)
+					}
+					if _, err = fmt.Fprint(env.Out, line); err != nil {
+						break
+					}
+					shown = append(shown, it.seen())
 				}
-				collect(it)
 			}
-			return nil
+			if !peek {
+				_ = lg.CollectAll(shown)
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&peek, "peek", false, "don't mark finished jobs as collected")

@@ -98,29 +98,38 @@ func (l Ledger) Resolve(server, key, id string) error {
 	})
 }
 
+// Seen is why a job no longer needs collecting: its outcome was shown to someone, or (Note) the
+// server no longer knows it.
+type Seen struct {
+	Server, ID string
+	Outcome    api.State
+	Note       string
+}
+
 // Collect marks a job's outcome as seen. Only terminal outcomes collect a job: a job awaiting
 // confirmation still needs its agent. Call it after the outcome was shown, never before.
 func (l Ledger) Collect(server, id string, outcome api.State) error {
-	if !outcome.Terminal() || id == "" {
+	return l.CollectAll([]Seen{{Server: server, ID: id, Outcome: outcome}})
+}
+
+// CollectAll is Collect for several jobs in one durable write; those with a Note are dropped,
+// recording why. Entries already collected, by any process, are left as they are.
+func (l Ledger) CollectAll(seen []Seen) error {
+	type job struct{ server, id string }
+	jobs := map[job]Seen{}
+	for _, s := range seen {
+		if s.ID != "" && (s.Outcome.Terminal() || s.Note != "") {
+			jobs[job{s.Server, s.ID}] = s
+		}
+	}
+	if len(jobs) == 0 {
 		return nil
 	}
-	return l.mark(server, id, func(e *Entry) {
-		e.Collected, e.CollectedAt, e.Outcome = true, l.now(), outcome
-	})
-}
-
-// Drop stops tracking a job the server no longer knows, recording why.
-func (l Ledger) Drop(server, id, note string) error {
-	return l.mark(server, id, func(e *Entry) {
-		e.Collected, e.CollectedAt, e.Note = true, l.now(), note
-	})
-}
-
-func (l Ledger) mark(server, id string, fn func(*Entry)) error {
 	return l.update(func(es []Entry) []Entry {
 		for i := range es {
-			if es[i].Server == server && es[i].ID == id && !es[i].Collected {
-				fn(&es[i])
+			e := &es[i]
+			if s, ok := jobs[job{e.Server, e.ID}]; ok && !e.Collected {
+				e.Collected, e.CollectedAt, e.Outcome, e.Note = true, l.now(), s.Outcome, s.Note
 			}
 		}
 		return es
