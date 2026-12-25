@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Build-number lookup in at most two requests
+- A TestFlight job reads App Store Connect's highest build number from two pages fetched at once
+  (the newest 200 uploads and the first 200 by version) instead of paging through every build.
+  Jobs for apps with more than 10,000 builds no longer fail with `asc.error` at the page cap.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

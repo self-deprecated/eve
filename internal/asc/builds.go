@@ -110,11 +110,19 @@ func (c *Client) AppByBundleID(ctx context.Context, bundleID string) (App, error
 	return App{}, fmt.Errorf("%w: App Store Connect has no app record for %s; create it once in App Store Connect", ErrNotFound, bundleID)
 }
 
+// buildNumberSorts are the listings LatestBuildNumber reads, one page of each. Newest first
+// comes first: it alone says whether a second page exists.
+var buildNumberSorts = [...]string{"-uploadedDate", "-version"}
+
 // LatestBuildNumber returns the highest build number App Store Connect knows for this app,
 // platform and marketing version, for the build-number allocator's floor (docs/design.md §6.3
 // step 1). Build numbers compare numerically ("9" < "10" < "202610161458"); ok is false when
 // the version has no builds.
 // An empty version considers every version of the app.
+//
+// It reads the 200 newest uploads and the first 200 by version, at once, however many builds
+// there are. Apple does not say whether version sorts as a number or as text. If as text, a
+// number that is neither among the 200 newest nor in the first 200 as text is missed.
 func (c *Client) LatestBuildNumber(ctx context.Context, appID, version string) (string, bool, error) {
 	q := url.Values{
 		"filter[app]":                        {appID},
@@ -128,27 +136,60 @@ func (c *Client) LatestBuildNumber(ctx context.Context, appID, version string) (
 		// Any version: eve's build numbers are monotonic across versions (docs/design.md §6.3).
 		q.Del("filter[preReleaseVersion.version]")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // drops the second request when the first is enough or fails
+	type page struct {
+		best string
+		more bool
+		err  error
+	}
+	var pages [len(buildNumberSorts)]chan page
+	for i, sort := range buildNumberSorts {
+		q.Set("sort", sort)
+		path, ch := "/v1/builds?"+q.Encode(), make(chan page, 1)
+		pages[i] = ch
+		go func() {
+			best, more, err := c.highestOnPage(ctx, path)
+			ch <- page{best, more, err}
+		}()
+	}
 	var best string
-	err := c.getAll(ctx, "/v1/builds?"+q.Encode(), func(doc *document) (bool, error) {
-		builds, err := doc.list()
-		if err != nil {
-			return false, err
+	for _, ch := range pages {
+		p := <-ch
+		if p.err != nil {
+			return "", false, p.err
 		}
-		for _, r := range builds {
-			var a struct {
-				Version string `json:"version"`
-			}
-			if json.Unmarshal(r.Attributes, &a) == nil && a.Version != "" &&
-				(best == "" || CompareBuildNumbers(a.Version, best) > 0) {
-				best = a.Version
-			}
+		if best == "" || (p.best != "" && CompareBuildNumbers(p.best, best) > 0) {
+			best = p.best
 		}
-		return false, nil
-	})
+		if !p.more {
+			break // this page held every build
+		}
+	}
+	return best, best != "", nil
+}
+
+// highestOnPage returns the highest build number on one page of builds ("" for none) and
+// whether more pages follow.
+func (c *Client) highestOnPage(ctx context.Context, path string) (best string, more bool, err error) {
+	doc, err := c.get(ctx, path)
 	if err != nil {
 		return "", false, err
 	}
-	return best, best != "", nil
+	builds, err := doc.list()
+	if err != nil {
+		return "", false, err
+	}
+	for _, r := range builds {
+		var a struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(r.Attributes, &a) == nil && a.Version != "" &&
+			(best == "" || CompareBuildNumbers(a.Version, best) > 0) {
+			best = a.Version
+		}
+	}
+	return best, doc.Links.Next != "", nil
 }
 
 // CompareBuildNumbers compares two CFBundleVersion strings numerically, component by
