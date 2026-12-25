@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -373,18 +374,16 @@ type WaitOptions struct {
 
 // Wait follows a job's events until it is terminal or awaiting confirmation and returns the
 // final result document. It never gives up while the server is merely unreachable or
-// restarting: it reconnects with Last-Event-ID, so events are neither lost nor repeated. It
-// stops on answers that will not change (bad token, unknown job) and when ctx ends; everything,
-// including the final result fetch, stays within ctx's deadline. On a deadline it returns the
-// last state it saw with ctx.Err().
+// restarting, or the connection goes silent: it reconnects with Last-Event-ID, so events are
+// neither lost nor repeated. It stops on answers that will not change (bad token, unknown job)
+// and when ctx ends; everything, including the final result fetch, stays within ctx's deadline.
+// On a deadline it returns the last state it saw with ctx.Err().
 func (c *Client) Wait(ctx context.Context, id string, o WaitOptions) (api.Result, error) {
 	var last int64
 	lastState := api.State("")
-	backoff := time.Second
+	var retry backoff
 	for {
-		connected := false
-		stop, err := c.follow(ctx, id, &last, func(ev api.Event) {
-			connected = true
+		stop, healthy, err := c.follow(ctx, id, &last, func(ev api.Event) {
 			if ev.Kind == api.EventTransition {
 				lastState = ev.State
 			}
@@ -410,25 +409,28 @@ func (c *Client) Wait(ctx context.Context, id string, o WaitOptions) (api.Result
 		if permanent(err) {
 			return api.Result{}, err
 		}
-		if connected {
-			backoff = time.Second
+		if healthy {
+			retry = backoff{}
 		}
+		delay := retry.next()
 		if o.OnReconnect != nil {
-			o.OnReconnect(err, backoff)
+			o.OnReconnect(err, delay)
 		}
 		select {
 		case <-ctx.Done():
 			return api.Result{ID: id, Outcome: lastState}, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(delay):
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		if errors.Is(err, errSilent) {
+			c.HTTP.CloseIdleConnections() // or HTTP/2 would send the next request down the dead connection
+		}
 	}
 }
 
 // finalResult fetches the current result document, retrying while the server is unreachable,
 // within ctx.
 func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error) {
-	backoff := time.Second
+	var retry backoff
 	for {
 		r, err := c.Job(ctx, id)
 		if err == nil || permanent(err) {
@@ -440,10 +442,50 @@ func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error)
 		select {
 		case <-ctx.Done():
 			return r, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(retry.next()):
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.HTTP.CloseIdleConnections() // as in Wait: the connection went silent
+		}
 	}
+}
+
+const (
+	// silenceLimit is three missed heartbeats (the server sends one every 15 s). It also covers
+	// connecting and the response headers, which servers before the early flush sent only with
+	// the first event or heartbeat.
+	silenceLimit = 45 * time.Second
+	// healthyAfter is how long a stream must last for the next retry to be quick again, so a
+	// server that accepts and drops every connection still sees the backoff grow.
+	healthyAfter = 5 * time.Second
+	firstRetry   = 50 * time.Millisecond
+	maxRetry     = 30 * time.Second
+)
+
+// errSilent ends a stream on which nothing, not even a heartbeat, arrived for silenceLimit.
+var errSilent = fmt.Errorf("nothing received for %s", silenceLimit)
+
+// backoff yields retry delays doubling from firstRetry to maxRetry, each shortened by up to half
+// at random so that clients dropped together do not return together. The zero value is ready.
+type backoff struct{ step time.Duration }
+
+func (b *backoff) next() time.Duration {
+	b.step = min(max(b.step*2, firstRetry), maxRetry)
+	return (b.step/2 + rand.N(b.step/2)).Round(time.Millisecond)
+}
+
+// aliveReader calls alive whenever bytes arrive.
+type aliveReader struct {
+	r     io.Reader
+	alive func()
+}
+
+func (a aliveReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.alive()
+	}
+	return n, err
 }
 
 // permanent reports whether retrying cannot help: the server answered with a client error
@@ -455,11 +497,20 @@ func permanent(err error) bool {
 }
 
 // follow reads one SSE connection. It reports done when a terminal or awaiting_confirmation
-// event arrived.
-func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent func(api.Event)) (bool, error) {
+// event arrived, and healthy when the connection brought a new event or lasted healthyAfter.
+func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent func(api.Event)) (done, healthy bool, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer func() {
+		if !done && context.Cause(ctx) == errSilent {
+			err = &ErrUnreachable{errSilent}
+		}
+	}()
+	silence := time.AfterFunc(silenceLimit, func() { cancel(errSilent) })
+	defer silence.Stop()
 	r, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/v1/jobs/"+url.PathEscape(id)+"/events", nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	r.Header.Set("Authorization", "Bearer "+c.Token)
 	r.Header.Set("Accept", "text/event-stream")
@@ -468,13 +519,16 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 	}
 	resp, err := c.HTTP.Do(r)
 	if err != nil {
-		return false, &ErrUnreachable{err}
+		return false, false, &ErrUnreachable{err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return false, decode(resp, nil)
+		return false, false, decode(resp, nil)
 	}
-	sc := bufio.NewScanner(resp.Body)
+	opened, first := time.Now(), *last
+	defer func() { healthy = *last > first || time.Since(opened) >= healthyAfter }()
+	silence.Reset(silenceLimit)
+	sc := bufio.NewScanner(aliveReader{resp.Body, func() { silence.Reset(silenceLimit) }})
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var data strings.Builder
 	for sc.Scan() {
@@ -490,16 +544,16 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 					onEvent(ev)
 				}
 				if ev.Kind == api.EventTransition && (ev.State.Terminal() || ev.State == api.StateAwaitingConfirmation) {
-					return true, nil
+					return true, false, nil
 				}
 			}
 			data.Reset()
 		}
 	}
 	if err := sc.Err(); err != nil && ctx.Err() == nil {
-		return false, &ErrUnreachable{err}
+		return false, false, &ErrUnreachable{err}
 	}
 	// The server closes the stream after a terminal event; a clean close without one means the
 	// subscriber fell behind or the server restarted: reconnect.
-	return false, io.ErrUnexpectedEOF
+	return false, false, io.ErrUnexpectedEOF
 }

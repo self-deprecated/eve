@@ -93,4 +93,5 @@ top-level directory. Secret material in the bundle always fails the job.
 Jobs, events and notifications are committed atomically in SQLite. A server restart kills orphaned
 builds, then resumes or requeues jobs. An interrupted upload is checked with App Store Connect
 instead of being uploaded twice. `eve wait` reconnects through network drops and server restarts
-without losing events.
+without losing events, usually within a second once the server answers. It treats 45 s without
+even a heartbeat as a dead connection.
