@@ -54,8 +54,14 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 	if err := jc.Enter(api.StateBuilding, "building for the Simulator"); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(jc.Ctx, c.CheckTimeout)
+	defer cancel()
 	if err := c.logged(ws, "build", api.StateBuilding, func(log io.Writer) error {
-		return ws.tools.SimulatorBuild(jc.Ctx, spec, log)
+		err := ws.tools.SimulatorBuild(ctx, spec, log)
+		if c.timedOut(jc, ctx) {
+			return errHandled
+		}
+		return err
 	}); err != nil {
 		return swallow(err)
 	}
@@ -97,6 +103,8 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 
 	spec.SimulatorID = id
 	logPath := jc.LogPath("test")
+	ctx, cancel := context.WithTimeout(jc.Ctx, c.CheckTimeout)
+	defer cancel()
 	runs := groups
 	if len(runs) == 0 {
 		runs = []string{""} // the scheme's tests, unselected
@@ -120,10 +128,13 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 			if group != "" {
 				_, _ = fmt.Fprintf(log, "\n=== eve: test group %s ===\n", group)
 			}
-			return ws.tools.Test(jc.Ctx, gspec, log)
+			return ws.tools.Test(ctx, gspec, log)
 		})
 		if errors.Is(jc.Ctx.Err(), context.Canceled) {
 			return jc.Ctx.Err() // the next check's reset stops whatever was left running
+		}
+		if testErr != nil && c.timedOut(jc, ctx) {
+			return errHandled
 		}
 		var sum xcode.TestSummary
 		sum, sumErr = xcode.TestSummary{}, errors.New("no result bundle")
@@ -167,6 +178,17 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 		msg += " (" + strings.Join(tests.Groups, ", ") + ")"
 	}
 	return jc.Succeed(msg, nil)
+}
+
+// timedOut fails the job when ctx ran out of CheckTimeout, and reports whether it did. A hung
+// xcodebuild otherwise keeps its slot until someone notices.
+func (c *Check) timedOut(jc *queue.JobCtx, ctx context.Context) bool {
+	if jc.Ctx.Err() != nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	_ = jc.Fail("check.timeout", fmt.Sprintf("the check ran longer than %s and was stopped", c.CheckTimeout),
+		"Resubmit once: xcodebuild or the Simulator may have hung. If it happens again, a test is waiting forever (eve logs "+jc.Job.ID+").", nil)
+	return true
 }
 
 // codeFailure says whether a failure class is the code's own (a compile error, a failing test),

@@ -84,6 +84,7 @@ type Deps struct {
 	DeviceWait         time.Duration // how long device waits for the phone, default 10 min
 	DevicePoll         time.Duration // how often it checks, default 5 s
 	ExecTimeout        time.Duration // longest an exec command may run, default 1 h
+	CheckTimeout       time.Duration // longest a check may build and test, default 1 h
 }
 
 func (d *Deps) defaults() {
@@ -119,6 +120,9 @@ func (d *Deps) defaults() {
 	}
 	if d.ExecTimeout == 0 {
 		d.ExecTimeout = time.Hour
+	}
+	if d.CheckTimeout == 0 {
+		d.CheckTimeout = time.Hour
 	}
 	if d.RedactLog == nil {
 		d.RedactLog = func(w io.Writer, _ []string) io.WriteCloser { return nopCloser{w} }
