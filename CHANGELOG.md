@@ -3,10 +3,9 @@
 ## Unreleased
 
 ### Ready TestFlight builds are noticed sooner
-- While App Store Connect reports plenty of request allowance, a parked build is checked every
-  10 s (15 s after 10 minutes) instead of every 30 s (2 min). All parked jobs share a quarter of
-  the hourly allowance; as it runs low, or when Apple does not report it, the old pace applies.
-- A 429 from App Store Connect now pauses every parked job's checks, not only the one refused.
+- While App Store Connect reports at least half of the key's hourly allowance left, parked jobs
+  are also checked between the regular polls (every 30 s, then 2 min), using at most a twentieth
+  of the hourly limit. With one job parked, eve usually notices a ready build in 10 to 15 s.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

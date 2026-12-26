@@ -58,7 +58,6 @@ type Client struct {
 	tok    string
 	tokExp time.Time
 	rate   Rate
-	denied int // 429s in a row, for the pause when Apple names none
 }
 
 // New builds a client from the server's ASC key configuration, loading the .p8 key.
