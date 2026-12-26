@@ -39,14 +39,16 @@ maximum configured cleanup deadline and build/HTTP drain. A failed shutdown leav
 released lease pending for the sweep and never changes a check's outcome. `eve simulator list`
 retains the last error and JSON includes the release and last-attempt times.
 
-The worker checks pending cleanup at most once a minute while it can acquire the same host
-lock used by `eve run`. After the idle timeout, it retries only explicitly released leases.
+The server checks pending cleanup at most once a minute, while a slot is free and it can acquire
+the same host lock used by `eve run`. Queued jobs start meanwhile; when a check wants a device,
+cleanup stops after the device it is on and continues a minute later. After the idle timeout, it retries only explicitly released leases.
 Startup recovery waits for that lock without restarting the server or interrupting `eve run`;
 the wait ends promptly on server shutdown. Recovery stops Eve's recorded orphaned process groups and
 requeues/finishes interrupted jobs before cleanup can release their abandoned leases. Those
 leases get a **new full idle period**, starting at recovery, rather than an age calculated from
 before the crash. Terminal jobs' stale process-group bookkeeping does not pin their leases;
-unrecovered/running jobs retain theirs. `eve run` attempts pending
+unrecovered/running jobs retain theirs, and no sweep stops the device of a job that has yet to
+end, a requeued one included. `eve run` attempts pending
 cleanup once before its job but has no background timer after exit; ongoing retries require
 `eve serve`. A busy worker can delay cleanup beyond the timeout.
 

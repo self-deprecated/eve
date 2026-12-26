@@ -192,7 +192,9 @@ one until it expires, §20); isolating one app's builds from another's credentia
   tools/xcodegen-<ver>/           pinned, sha256-verified tools
 ```
 
-Retention (the worker applies it at most hourly; unfinished jobs are never touched): a day after
+Retention (applied at most hourly, beside the worker so that queued jobs start meanwhile, and from
+the directories that exist, since rows are kept; at a quarter of its pace while a job runs, and
+stopping between files at shutdown; unfinished jobs are never touched): a day after
 a job ends, its directory keeps only `logs/`, `artifacts/` and its bundle manifest (the workspace,
 unpacked upload, archive and build products go); after 30 days the directory goes too, except a
 baseline job's manifest. Uploads no unfinished job needs go after 7 days without use (a client's
@@ -305,8 +307,9 @@ drop, altool-style false result).
 `slots` jobs run at once (server.yml, default 2; Quartz has 8 cores and 16 GB). The worker
 takes queued jobs in order (priority, then age) into free slots. Jobs in
 `processing`/`distributing` move to a watcher goroutine and free their slot. The server holds
-`eve.lock` while any job runs and gives it up when idle; `eve run` (on Quartz) takes the same
-lock, so a local run and the server never build at once.
+`eve.lock` while any job or the Simulator sweep runs and gives it up when idle; `eve run` (on
+Quartz) takes the same lock, so a local run and the server never build at once. While jobs are
+queued and `eve run` has the lock, the worker tries for it every 200 ms.
 
 What jobs running at once must not share:
 
@@ -316,8 +319,11 @@ What jobs running at once must not share:
 - *Simulators.* A check takes a warm device (§6.5) that no unfinished job has; if every warm
   device for its type and runtime is in use, it makes another, so the pool grows to as many
   checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.
-  The Simulator sweep runs under the lifecycle lock while slots are busy; it leaves devices of
-  unfinished jobs alone and retires warm devices only after hours unused.
+  The Simulator sweep runs under the lifecycle lock beside the worker, so jobs start and run
+  meanwhile. It never stops a device an unfinished job names, and that doesn't rest on the lock: a
+  warm device is retired in one statement that requires its job to have ended, a check gets it in
+  one that requires it not to be retired, and only retired devices are shut down or deleted. The
+  sweep lets a check that waits for a device in after the one it is on.
 - *The paired iPhone.* `device` jobs, and `exec` jobs marked `phone` (`--phone`, or eve.yml
   `exec.phone` naming the script; the client decides, so an older server simply runs them one
   at a time as before), take the phone as well as a slot, one at a time. A phone job that can't
@@ -1371,7 +1377,7 @@ boot). Requirements if it goes ahead:
 - Locks are taken in a fixed order (build, then test); `eve run` takes only the lanes its verb
   needs; `Recover` takes both. The Simulator sweep runs on the test lane and its invariant
   ("nothing is using an eve Simulator while the sweep holds the lock") is restated for lanes;
-  `lastSweep` and `lastPrune` move to one coordinator goroutine.
+  the sweep's and the prune's bookkeeping (`chore`) moves to one coordinator goroutine.
 - Build compile parallelism is capped while a test phase runs if the measurement calls for it.
 - One test lane only: a second UI-testing Simulator beside a build is not worth the memory risk,
   and with step 1 there should be little queue left.

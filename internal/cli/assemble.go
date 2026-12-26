@@ -86,13 +86,11 @@ func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog
 	q.Slots, q.PhoneHold = cfg.JobSlots(), cfg.Device.PhoneHold()
 	sys.Queue = q
 	lifecycle := &simulator.Manager{Store: st, DataDir: cfg.DataDir, Settings: cfg.Simulators}
-	var lastSweep time.Time
 	q.Maintain = func(ctx context.Context) {
 		automatic := cfg.Simulators.IdleAfter() > 0 || cfg.Simulators.DeleteSettledAfter() > 0
-		if !automatic || time.Since(lastSweep) < time.Minute {
+		if !automatic {
 			return
 		}
-		lastSweep = time.Now()
 		sweep, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		tools := xcode.Tools{Runner: deps.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
