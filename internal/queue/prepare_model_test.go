@@ -40,7 +40,7 @@ type slowSim struct {
 	xcode.SimDevice
 	booted bool          // ever
 	left   time.Duration // of the boot in progress
-	bg     bool          // in the background band, where it boots at a third of the pace
+	bg     bool          // in the background band, where it boots at a third of the pace and slows no other
 }
 
 func (w *slowSims) wrong(format string, args ...any) {
@@ -157,31 +157,29 @@ func (w *slowSims) background(pid int, on bool) error {
 	return nil
 }
 
-// booting is how many devices are booting.
-func (w *slowSims) booting() (n int) {
-	for _, d := range w.devs {
-		if d.State == "Booted" && d.left > 0 {
-			n++
-		}
-	}
-	return n
-}
-
 // turn moves the boots in progress on, until ctx ends.
 func (w *slowSims) turn(ctx context.Context) {
 	const step = 100 * time.Millisecond
 	for ctx.Err() == nil {
 		w.mu.Lock()
-		n := w.booting()
+		n, normal := 0, 0
 		for _, d := range w.devs {
 			if d.State == "Booted" && d.left > 0 {
-				pace := step / time.Duration(n)
-				if d.bg {
-					pace /= 3
+				if n++; !d.bg {
+					normal++
 				}
-				if d.left -= pace; d.left <= 0 {
-					d.booted = true
-				}
+			}
+		}
+		for _, d := range w.devs {
+			if d.State != "Booted" || d.left <= 0 {
+				continue
+			}
+			pace := step / 3 / time.Duration(n) // in the background
+			if !d.bg {
+				pace = step / time.Duration(normal)
+			}
+			if d.left -= pace; d.left <= 0 {
+				d.booted = true
 			}
 		}
 		w.mu.Unlock()

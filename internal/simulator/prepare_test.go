@@ -298,8 +298,12 @@ func TestOtherJobsLeaveAnIdleBootAlone(t *testing.T) {
 		j := x.job(api.VerbCheck, api.StateTesting)
 		began := time.Now()
 		id, _, err := x.m.Warm(context.Background(), x.tools, "iPad", "iOS", j.ID)
-		if took := time.Since(began); err != nil || took > bootTime+time.Second || x.bg[int(id[35]-'0')] {
-			t.Fatalf("%v after %v, background %v", err, took, x.bg)
+		took := time.Since(began)
+		x.mu.Lock()
+		slow := x.bg[int(id[35]-'0')]
+		x.mu.Unlock()
+		if err != nil || took > bootTime+time.Second || slow {
+			t.Fatalf("%v after %v, in the background: %v", err, took, slow)
 		}
 		if note := <-done; !strings.Contains(note, "prepared a Simulator") {
 			t.Fatal(note)
