@@ -193,7 +193,8 @@ one until it expires, §20); isolating one app's builds from another's credentia
 ```
 
 Retention (applied at most hourly, beside the worker so that queued jobs start meanwhile, and from
-the directories that exist, since rows are kept; unfinished jobs are never touched): a day after
+the directories that exist, since rows are kept; at a quarter of its pace while a job runs, and
+stopping between files at shutdown; unfinished jobs are never touched): a day after
 a job ends, its directory keeps only `logs/`, `artifacts/` and its bundle manifest (the workspace,
 unpacked upload, archive and build products go); after 30 days the directory goes too, except a
 baseline job's manifest. Uploads no unfinished job needs go after 7 days without use (a client's
@@ -319,9 +320,10 @@ What jobs running at once must not share:
   device for its type and runtime is in use, it makes another, so the pool grows to as many
   checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.
   The Simulator sweep runs under the lifecycle lock beside the worker, so jobs start and run
-  meanwhile; it leaves devices of unfinished jobs alone and retires warm devices only after hours
-  unused. A check takes the same lock before it picks a device, so the sweep can't take that
-  device from it; the sweep lets a waiting check in after the device it is on.
+  meanwhile. It never stops a device an unfinished job names, and that doesn't rest on the lock: a
+  warm device is retired in one statement that requires its job to have ended, a check gets it in
+  one that requires it not to be retired, and only retired devices are shut down or deleted. The
+  sweep lets a check that waits for a device in after the one it is on.
 - *The paired iPhone.* `device` jobs, and `exec` jobs marked `phone` (`--phone`, or eve.yml
   `exec.phone` naming the script; the client decides, so an older server simply runs them one
   at a time as before), take the phone as well as a slot, one at a time. A phone job that can't

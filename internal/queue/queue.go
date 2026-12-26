@@ -64,6 +64,7 @@ type Queue struct {
 	phone    phoneUse
 	// sweeping is Maintain, pruning the retention rules (prune.go).
 	sweeping, pruning chore
+	maintainEvery     time.Duration
 	// hostUnlock releases the host lock; only Run's goroutine touches it, and hostWaiting.
 	hostUnlock  func()
 	hostWaiting bool           // another process has the host lock, and that is logged
@@ -71,7 +72,6 @@ type Queue struct {
 }
 
 const (
-	maintainEvery = time.Minute
 	// hostRetryEvery is how soon the worker tries again for a host lock that queued jobs wait for.
 	hostRetryEvery = 200 * time.Millisecond
 )
@@ -144,7 +144,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 	}
 	return &Queue{
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
-		OrphanGrace: 20 * time.Second, Slots: 1,
+		OrphanGrace: 20 * time.Second, Slots: 1, maintainEvery: time.Minute,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
 	}
 }
@@ -233,7 +233,7 @@ func (q *Queue) fill(ctx context.Context) error {
 		q.hostUnlock, q.hostWaiting = unlock, false
 	}
 	if q.Maintain != nil {
-		q.background(&q.sweeping, maintainEvery, func() { q.Maintain(ctx) })
+		q.background(&q.sweeping, q.maintainEvery, func() { q.Maintain(ctx) })
 	}
 	queued, err := q.Store.Queued(ctx)
 	if err != nil {

@@ -47,7 +47,8 @@ the wait ends promptly on server shutdown. Recovery stops Eve's recorded orphane
 requeues/finishes interrupted jobs before cleanup can release their abandoned leases. Those
 leases get a **new full idle period**, starting at recovery, rather than an age calculated from
 before the crash. Terminal jobs' stale process-group bookkeeping does not pin their leases;
-unrecovered/running jobs retain theirs. `eve run` attempts pending
+unrecovered/running jobs retain theirs, and no sweep stops the device of a job that has yet to
+end, a requeued one included. `eve run` attempts pending
 cleanup once before its job but has no background timer after exit; ongoing retries require
 `eve serve`. A busy worker can delay cleanup beyond the timeout.
 

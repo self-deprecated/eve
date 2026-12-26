@@ -160,3 +160,34 @@ func TestPruneStopsWhenCancelled(t *testing.T) {
 		t.Fatal("pruned after shutdown")
 	}
 }
+
+func TestRemovalStopsBetweenFilesAndRestsWhileAJobRuns(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "job")
+	for i := range 50 {
+		p := filepath.Join(dir, "src", fmt.Sprint(i%5), fmt.Sprint(i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	looks := 0
+	rm := remover{ctx: ctx, busy: func() bool { looks++; cancel(); return true }, since: time.Now().Add(-time.Hour)}
+	began := time.Now()
+	if rm.remove(dir) || rm.bytes != 0 { // its first pause, three hours long, ends with the server
+		t.Fatal("went on removing after shutdown")
+	}
+	if looks != 1 || time.Since(began) > 10*time.Second {
+		t.Fatalf("looked for running jobs %d times, paused %v", looks, time.Since(began))
+	}
+	rm = remover{ctx: context.Background(), busy: func() bool { return false }}
+	if !rm.remove(dir) || rm.bytes != 50 {
+		t.Fatalf("the next pass removed %d bytes, want 50", rm.bytes)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("left the directory")
+	}
+}
