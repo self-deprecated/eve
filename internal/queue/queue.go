@@ -703,12 +703,15 @@ func (q *Queue) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Side by side, as each may take all of its grace; nothing is resumed before all are gone.
+	var orphans sync.WaitGroup
 	for _, j := range jobs {
 		if j.Pgid > 1 && run.GroupAlive(j.Pgid) && run.OwnedByUs(j.Pgid) {
 			q.Log.Warn("killing orphaned process group", "job", j.ID, "pgid", j.Pgid)
-			run.KillGroup(j.Pgid, q.OrphanGrace)
+			orphans.Go(func() { run.KillGroup(j.Pgid, q.OrphanGrace) })
 		}
 	}
+	orphans.Wait()
 	for _, j := range jobs {
 		switch j.State {
 		case api.StateQueued, api.StateAwaitingConfirmation, api.StateProcessing, api.StateDistributing:

@@ -295,7 +295,7 @@ What to Test was set and whether the tester has accepted their invite. Hard cap 
 
 ### 5.5 Restart recovery
 
-On start, after killing orphaned process groups (§4.1), each non-terminal job resumes by phase:
+On start, after killing orphaned process groups (§4.1), all of them at once, each non-terminal job resumes by phase:
 
 | Phase at crash | Recovery |
 |---|---|
