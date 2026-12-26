@@ -146,6 +146,9 @@ func (t *Testflight) archive(jc *queue.JobCtx, ws *workspace, appID, archive str
 	}
 	if ws.tree != nil {
 		spec.Settings = map[string]string{"EVE_JOB": jc.Job.ID}
+		if os.Getenv("EVE_EXP_CACHE") != "" {
+			spec.Settings["COMPILATION_CACHE_ENABLE_CACHING"] = "YES"
+		}
 		path := jc.LogPath("archive")
 		from, err := t.build(ws, path, func(log io.Writer) error {
 			_ = os.RemoveAll(archive)

@@ -1,4 +1,4 @@
-"""TestFlight archives, signing off. argv: eve (with the throwaway reuse switch), mode (timing | cases)."""
+"""TestFlight archives, signing off. argv: eve (with the throwaway reuse switch), mode (today | reuse | cache | cases)."""
 from lib2 import *
 BIN, MODE = sys.argv[1], sys.argv[2]; sys.argv = sys.argv[:1]
 import app
@@ -6,13 +6,14 @@ SRC, CONF, DATA = app.GOLD, ROOT + "/c/server.yml", ROOT + "/c/data"
 D = DATA + "/derived/demo/testflight"
 setup(); w(ROOT + "/no", "NO    \n"); w(ROOT + "/secret", "SECRET_0001\n")
 w(CONF, f"team: ABCDE12345\ndataDir: {DATA}\nlisten: 127.0.0.1:4790\napps:\n  demo:\n    bundleId: dev.example.Demo\n    sizeGuard: {{bundle: {{growth: 900%, files: 900%}}}}\n    secrets: {{CODE_SIGNING_ALLOWED: 'file:{ROOT}/no', DEMO_SECRET: 'file:{ROOT}/secret'}}\n")
+CACHED = MODE in ("cache", "cases")
 def run(name, inc=True, clean=False):
     if clean:   # same paths, nothing built before; the package checkouts stay, as eve's own clean build keeps them
         for x in glob.glob(D + "/*"):
             if os.path.basename(x) != "SourcePackages": shutil.rmtree(x, ignore_errors=True) if os.path.isdir(x) else os.remove(x)
     if os.path.exists(DATA + "/eve.db"):
         db = sqlite3.connect(DATA + "/eve.db"); db.execute("delete from build_numbers"); db.commit(); db.close()
-    r = eve(BIN, CONF, "run", "testflight", SRC, "--build-number", "7", env={"EVE_EXP_INC_ARCHIVE": "1"} if inc else {})
+    r = eve(BIN, CONF, "run", "testflight", SRC, "--build-number", "7", env=dict({"EVE_EXP_INC_ARCHIVE": "1"} if inc else {}, **({"EVE_EXP_CACHE": "1"} if CACHED and not clean else {})))
     if name.endswith("first"): print(sh(f"find {D} -name build.db", quiet=True).stdout, flush=True)
     if inc and not clean and not name.endswith("first") and "incrementally" not in r.plan: say("NOT INCREMENTAL:", name, r.plan)
     show(name, r, None)
@@ -26,7 +27,7 @@ def verdict(what, a, b):
     c = compare(a, b) if a and b else ["missing"]
     say(f"VERDICT {what}: " + ("IDENTICAL, every byte outside asset catalogue timestamps" if not c else f"{len(c)} differ: " + " || ".join(c[:12])))
 
-if MODE in ("today", "reuse"):
+if MODE in ("today", "reuse", "cache"):
     app.generate(); pl = open(SRC + "/App/Info.plist").read(); assert "<string>1</string>" in pl
     w(SRC + "/App/Info.plist", pl.replace("<string>1</string>", "<string>$(CURRENT_PROJECT_VERSION)</string>")); w(SRC + "/eve.yml", "app: demo\nproject: {xcodegen: project.yml, scheme: Demo}\n")
     F, C = "FeatureB/FeatureB010.swift", "Core/Core010.swift"
@@ -42,7 +43,14 @@ if MODE in ("today", "reuse"):
     app.edit("App/App005.swift"); d6, _ = run("reusing, body edit in the app target")
     if left() > 300: d7, _ = run("clean at the same path, last tree", clean=True); verdict("reused against clean, last tree", d6, d7)
     if left() > 300: d8, _ = run("clean again", clean=True); verdict("clean against clean", d7, d8)
-    sizes(D, D + "/*"); sys.exit()
+    sizes(D, D + "/*")
+    if MODE == "cache" and left() > 500:   # the most reuse could give: a plain Release build, not an archive
+        S = D + ".work/src"
+        X = f"xcodebuild build -project Demo.xcodeproj -scheme Demo -configuration Release -destination generic/platform=iOS -derivedDataPath {ROOT}/rel CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION=7 > {ROOT}/rel.log 2>&1 || (grep error: {ROOT}/rel.log | head; exit 1)"
+        say("plain Release build: first, same tree, same tree, one body edit")
+        for i in range(3): sh(X, cwd=S)
+        q = open(f"{S}/{F}").read(); w(f"{S}/{F}", re.sub(r"MARK_(\w+?)_\w*\"", r'MARK_\1_zz"', q)); sh(X, cwd=S)
+    sys.exit()
 
 def gen():
     M = lambda k: f"{k}_0001"
@@ -103,6 +111,12 @@ STEPS = [("same tree", lambda: None, "", ""),
  ("build secret", lambda: w(ROOT + "/secret", "SECRET_0002\n"), "SECRET_0002", "SECRET_0001")]
 snaps, res = [], []
 run("reusing, first")
+marks = [D + "/Build/Intermediates.noindex/ArchiveIntermediates/marker", D + "/Build/Intermediates.noindex/ArchiveIntermediates/Demo/marker", D + "/Build/Intermediates.noindex/ArchiveIntermediates/Demo/IntermediateBuildFilesPath/marker", D + "/Build/marker"]
+for m in marks: w(m, "x")
+I = D + "/Build/Intermediates.noindex/ArchiveIntermediates/Demo"; before = os.stat(I)
+run("reusing, only to see what archive deletes"); after = os.stat(I)
+for m in marks: say("marker", m[len(D):], "SURVIVED" if os.path.exists(m) else "DELETED")
+say("ArchiveIntermediates/Demo inode", before.st_ino, "->", after.st_ino)
 for i, (name, do, there, gone) in enumerate(STEPS):
     do(); d, r = run("reusing: " + name)
     if d:

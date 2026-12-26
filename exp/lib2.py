@@ -83,7 +83,7 @@ def eve(binary, conf, *args, env=None, timeout=2400):
             if i >= 0 and lw.when(p, i): r.resolved = lw.when(p, i) - born
             m = re.search(rb"^(SwiftCompile|SwiftDriver|CompileC|SwiftEmitModule|ScanDependencies|PhaseScriptExecution) ", raw, re.M)
             if m and lw.when(p, m.start()): r.first = lw.when(p, m.start()) - born
-    r.tasks = collections.Counter(re.findall(r"^(SwiftCompile|SwiftEmitModule|SwiftDriver|CompileC|Ld|Libtool|PhaseScriptExecution|CompileAssetCatalog\w*|GenerateDSYMFile|Copy|CpResource|ProcessInfoPlistFile|PrecompileModule|SwiftExplicitDependency\w*) ", r.log, re.M))
+    r.tasks = collections.Counter(re.findall(r"^(SwiftCompile|SwiftEmitModule|SwiftDriver|CompileC|SwiftCaching\w+|ClangCaching\w+|Ld|Libtool|PhaseScriptExecution|CompileAssetCatalog\w*|GenerateDSYMFile|Copy|CpResource|ProcessInfoPlistFile|PrecompileModule|SwiftExplicitDependency\w*) ", r.log, re.M))
     r.xc = sum(s for n, s, _ in r.steps if n in ("build", "archive"))
     return r
 
@@ -95,6 +95,7 @@ def show(name, r, want=0):
         errs = re.findall(r"^.*(?:error:|fatal error|FAILED|failed with).*$", r.log, re.M)[:12]
         print("     UNEXPECTED\n" + r.stdout[-2500:] + "\n--- errors\n" + "\n".join(errs))
         for p in sorted(glob.glob(r.dir + "/logs/*.log")): print("---", p, "\n" + open(p, errors="replace").read()[-1200:])
+    for m in re.findall(r"^.*(?:cacheable tasks|CompilationCacheMetrics).*$", r.log, re.M)[:4]: print("     cache:", m.strip()[:200])
     sys.stdout.flush()
     keep(r, name)
 
