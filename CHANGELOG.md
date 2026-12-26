@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The right Simulator runtime when two have one version
+- Xcode 27 can list two runtimes of the same iOS version, one of them for a single special iPhone,
+  in either order. A check took the first, so it could fail with `simulator.unavailable` for the
+  device type eve.yml names, or test on the odd device. It now takes the runtime that offers the
+  wanted type, then the one with the most device types.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,6 +127,8 @@ type SimRuntime struct {
 
 // PickSimulator chooses the newest available iOS runtime and an iPhone it supports: the device
 // type named want if given, else the newest "Pro" model (iPhone 17 Pro over iPhone 16 Pro Max).
+// Xcode 27 can list several runtimes of one version, some for a single special device, in any
+// order: see tieBefore.
 func PickSimulator(runtimes []SimRuntime, want string) (runtime, deviceType string, err error) {
 	var best *SimRuntime
 	for i := range runtimes {
@@ -133,7 +136,7 @@ func PickSimulator(runtimes []SimRuntime, want string) (runtime, deviceType stri
 		if r.Platform != "iOS" || !r.IsAvailable {
 			continue
 		}
-		if best == nil || versionLess(best.Version, r.Version) {
+		if best == nil || versionLess(best.Version, r.Version) || !versionLess(r.Version, best.Version) && tieBefore(r, best, want) {
 			best = r
 		}
 	}
@@ -162,6 +165,21 @@ func PickSimulator(runtimes []SimRuntime, want string) (runtime, deviceType stri
 		return "", "", fmt.Errorf("iOS %s supports no iPhone Simulator", best.Version)
 	}
 	return best.Identifier, pick, nil
+}
+
+// tieBefore reports whether to take a over b, two runtimes of one version: the one that offers the
+// wanted device type, then the general one (more device types), then the first by name.
+func tieBefore(a, b *SimRuntime, want string) bool {
+	offers := func(r *SimRuntime) bool {
+		return slices.ContainsFunc(r.DeviceTypes, func(d SimDeviceType) bool { return d.ProductFamily == "iPhone" && d.Name == want })
+	}
+	if x := offers(a); x != offers(b) {
+		return x
+	}
+	if len(a.DeviceTypes) != len(b.DeviceTypes) {
+		return len(a.DeviceTypes) > len(b.DeviceTypes)
+	}
+	return a.Identifier < b.Identifier
 }
 
 var modelNumber = regexp.MustCompile(`^iPhone (\d+)`)
