@@ -180,9 +180,9 @@ func fetchPending(ctx context.Context, c *client.Client, items []*pendingItem) {
 		t = t.Clone()
 		t.MaxIdleConnsPerHost = pendingRequests // the default, 2, would redial for most requests
 		defer t.CloseIdleConnections()
-		cc, hc := *c, *c.HTTP
-		hc.Transport, cc.HTTP = t, &hc
-		c = &cc
+		hc := *c.HTTP
+		hc.Transport = t
+		c = &client.Client{BaseURL: c.BaseURL, Token: c.Token, HTTP: &hc}
 	}
 	var (
 		wg     sync.WaitGroup
