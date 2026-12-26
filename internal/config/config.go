@@ -548,6 +548,9 @@ type RepoProject struct {
 type RepoCheck struct {
 	Test      bool   `yaml:"test"`
 	Simulator string `yaml:"simulator"` // device type name, e.g. "iPhone 17 Pro"; default: the newest Pro
+	// AllArchs makes a check without tests build for Intel Simulators too, not only for the build
+	// Mac's own architecture.
+	AllArchs bool `yaml:"allArchs"`
 	// Groups split the scheme's tests. "default" always runs; the others run when a submit asks
 	// for them (--tests ui). Without groups a check runs every test in the scheme.
 	Groups map[string]TestGroup `yaml:"groups"`

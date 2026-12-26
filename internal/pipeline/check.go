@@ -62,6 +62,9 @@ func (c *Check) run(jc *queue.JobCtx, r *checkRun) error {
 	if err := jc.Enter(api.StateBuilding, "building for the Simulator"); err != nil {
 		return err
 	}
+	if !ws.repo.Check.AllArchs {
+		spec.Arch = xcode.HostArch() // a generic destination builds them all; tests build for one device
+	}
 	if err := c.loggedBuild(ws, func(log io.Writer) error {
 		return ws.tools.SimulatorBuild(jc.Ctx, spec, log)
 	}); err != nil {
