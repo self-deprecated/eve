@@ -315,7 +315,12 @@ func ascFromConfig(cfg *config.Server) (*asc.Client, error) {
 	if cfg.ASC.KeyID == "" {
 		return nil, nil
 	}
-	return asc.New(cfg.ASC)
+	c, err := asc.New(cfg.ASC)
+	if err != nil {
+		return nil, err
+	}
+	c.MarkDir = cfg.DataDir
+	return c, nil
 }
 
 var _ notify.Outbox = outboxAdapter{}

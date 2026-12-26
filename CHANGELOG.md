@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Build-number lookup reads only new builds
+- A TestFlight job read every build the app has in App Store Connect to find the highest build
+  number. Now only the first lookup does; it leaves a mark in the data directory, and later ones
+  read newest uploads first, usually one request. If Apple's total does not match the mark, or
+  the mark is missing or damaged, eve reads every build again.
+- Jobs for apps with more than 10,000 builds no longer fail with `asc.error` at the page cap.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
