@@ -110,47 +110,6 @@ func (c *Client) AppByBundleID(ctx context.Context, bundleID string) (App, error
 	return App{}, fmt.Errorf("%w: App Store Connect has no app record for %s; create it once in App Store Connect", ErrNotFound, bundleID)
 }
 
-// LatestBuildNumber returns the highest build number App Store Connect knows for this app,
-// platform and marketing version, for the build-number allocator's floor (docs/design.md §6.3
-// step 1). Build numbers compare numerically ("9" < "10" < "202610161458"); ok is false when
-// the version has no builds.
-// An empty version considers every version of the app.
-func (c *Client) LatestBuildNumber(ctx context.Context, appID, version string) (string, bool, error) {
-	q := url.Values{
-		"filter[app]":                        {appID},
-		"filter[preReleaseVersion.version]":  {version},
-		"filter[preReleaseVersion.platform]": {Platform},
-		"filter[processingState]":            {allProcessingStates},
-		"fields[builds]":                     {"version"},
-		"limit":                              {"200"},
-	}
-	if version == "" {
-		// Any version: eve's build numbers are monotonic across versions (docs/design.md §6.3).
-		q.Del("filter[preReleaseVersion.version]")
-	}
-	var best string
-	err := c.getAll(ctx, "/v1/builds?"+q.Encode(), func(doc *document) (bool, error) {
-		builds, err := doc.list()
-		if err != nil {
-			return false, err
-		}
-		for _, r := range builds {
-			var a struct {
-				Version string `json:"version"`
-			}
-			if json.Unmarshal(r.Attributes, &a) == nil && a.Version != "" &&
-				(best == "" || CompareBuildNumbers(a.Version, best) > 0) {
-				best = a.Version
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		return "", false, err
-	}
-	return best, best != "", nil
-}
-
 // CompareBuildNumbers compares two CFBundleVersion strings numerically, component by
 // component ("1.10" > "1.9", "202610161458" > "42"). It returns -1, 0 or 1. Non-numeric
 // components compare as strings after numeric ones.
