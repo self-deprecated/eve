@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -496,6 +497,31 @@ type RepoExec struct {
 	// Phone lists repo scripts (paths as typed after `--`, e.g. ios/test-carplay.sh) that use the
 	// paired iPhone. An exec whose command names one runs alone on the phone, like --phone.
 	Phone []string `yaml:"phone"`
+	// SkipPrepare lists commands (as typed after `--`, or just their first words) that need no
+	// generated project, so they run without XcodeGen and pre (docs/design.md §6.6).
+	SkipPrepare []string `yaml:"skipPrepare"`
+}
+
+// SkipsPrepare reports whether command starts with an entry of SkipPrepare, or does so after the
+// program that runs it (bash ios/click.sh). It is stricter than UsesPhone, because skipping by
+// mistake breaks a script, and preparing by mistake only takes longer.
+func (e RepoExec) SkipsPrepare(command []string) bool {
+	for _, entry := range e.SkipPrepare {
+		if startsWith(command, strings.Fields(entry)) {
+			return true
+		}
+		if len(command) > 1 && (path.IsAbs(command[0]) || !strings.Contains(command[0], "/")) &&
+			startsWith(command[1:], strings.Fields(entry)) {
+			return true
+		}
+	}
+	return false
+}
+
+// startsWith reports whether command's first words are words; a leading ./ makes no difference.
+func startsWith(command, words []string) bool {
+	return len(words) > 0 && len(command) >= len(words) && path.Clean(command[0]) == path.Clean(words[0]) &&
+		slices.Equal(command[1:len(words)], words[1:])
 }
 
 // UsesPhone reports whether command names one of the scripts in Phone.

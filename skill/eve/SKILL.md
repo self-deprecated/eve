@@ -116,6 +116,10 @@ phone job waits for it while others run. When your phone job ends, the phone sta
 few minutes (server `device.hold`, default 5m): submit your next phone step (another CarPlay
 check, a few clicks) within that and it goes before other checkouts'. Nothing to release.
 
+Each exec runs XcodeGen and `pre` first. For a quick command that needs nothing they make (a
+click, a screenshot), list its first words under `exec.skipPrepare` in eve.yml, e.g.
+`exec: {skipPrepare: [ios/click.sh]}`.
+
 `eve apps --json` lists the `Verbs` each app allows, and `submit` refuses any other verb with
 exit 64 before uploading anything.
 
