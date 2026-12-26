@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Job lists stay fast as history grows
+- `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
+  instead of reading and sorting every job ever run; a job's deliveries, a new check looking for
+  older ones to replace, and restart recovery no longer read the whole history either. Results and
+  their order are the same. The first start after the update adds the indexes: under a second of
+  CPU for 50,000 jobs. An older `eve` can still open the database.
+- A migration and its schema version now commit together, so an interrupted start or two eves
+  opening an old database at once can no longer leave one that refuses to open.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
