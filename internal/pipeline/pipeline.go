@@ -227,10 +227,11 @@ func (d *Deps) prepareAt(jc *queue.JobCtx, sel xcode.Selected, tree *incremental
 	}
 
 	if tree != nil {
+		var err error
 		if sel.Version == "" {
-			sel.Version, _ = ws.tools.Version(jc.Ctx)
+			sel.Version, err = ws.tools.Version(jc.Ctx)
 		}
-		if sel.Version != "" {
+		if err == nil {
 			ws.inputs, _ = json.Marshal([]any{sel.DeveloperDir, sel.Version, app, settings, d.Config.Path, d.Config.Xcode})
 		}
 	}
