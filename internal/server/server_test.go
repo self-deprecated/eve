@@ -488,3 +488,28 @@ func TestOtherAppsBuildWithoutAServerYMLEntry(t *testing.T) {
 		t.Fatalf("GET /v1/apps lists other apps last: %+v", apps)
 	}
 }
+
+// A stream on a quiet job answers at once, and ends without a terminal event when the server
+// stops.
+func TestEventsStreamOpensAtOnceAndEndsOnStop(t *testing.T) {
+	f := newFixture(t, nil)
+	stopping := make(chan struct{})
+	f.s.Stopping = stopping
+	_, body := f.do(t, "POST", "/v1/jobs", f.tok, api.JobRequest{App: "driver", Verb: "testflight", Source: api.JobSource{SHA256: f.sha}})
+	var c api.JobCreated
+	_ = json.Unmarshal(body, &c)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // before the first heartbeat
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", f.srv.URL+"/v1/jobs/"+c.ID+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+f.tok)
+	req.Header.Set("Last-Event-ID", "999") // nothing to replay
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal("no headers on a quiet job:", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	close(stopping)
+	if b, err := io.ReadAll(resp.Body); err != nil || len(b) != 0 {
+		t.Fatalf("stream after stop: %q %v", b, err)
+	}
+}
