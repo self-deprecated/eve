@@ -1,0 +1,31 @@
+name: exp-deps
+on:
+  push:
+    branches: ["10wh-exp/deps-archives"]
+permissions:
+  contents: read
+concurrency:
+  group: exp-deps
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["spm.py", "expo.py check", "arch.py timing", "arch.py cases", "expo.py archive"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          sudo xcode-select -s /Applications/Xcode_27.app
+          go build -o "$RUNNER_TEMP/eve" ./cmd/eve
+      - run: |
+          set -- ${{ matrix.part }}
+          python3 -u "exp/$1" "$RUNNER_TEMP/eve" ${2:-}

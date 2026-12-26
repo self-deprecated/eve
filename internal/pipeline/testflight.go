@@ -55,7 +55,16 @@ func (t *Testflight) Run(jc *queue.JobCtx) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
-	ws, err := t.prepare(jc)
+	// THROWAWAY EXPERIMENT: archives that reuse derived data the way check and device do.
+	var ws *workspace
+	var err error
+	done := func() {}
+	if os.Getenv("EVE_EXP_INC_ARCHIVE") != "" {
+		ws, done, err = t.prepareIncremental(jc, api.VerbTestflight)
+	} else {
+		ws, err = t.prepare(jc)
+	}
+	defer done()
 	if err != nil {
 		return swallow(err)
 	}
@@ -135,7 +144,18 @@ func (t *Testflight) archive(jc *queue.JobCtx, ws *workspace, appID, archive str
 		DerivedData: jc.DerivedData(api.VerbTestflight),
 		BuildNumber: number, XCConfig: ws.xcconfig, Auth: auth,
 	}
-	if err := t.logged(ws, "archive", api.StateArchiving, func(log io.Writer) error { return ws.tools.Archive(jc.Ctx, spec, log) }); err != nil {
+	if ws.tree != nil {
+		spec.Settings = map[string]string{"EVE_JOB": jc.Job.ID}
+		path := jc.LogPath("archive")
+		from, err := t.build(ws, path, func(log io.Writer) error {
+			_ = os.RemoveAll(archive)
+			return ws.tools.Archive(jc.Ctx, spec, log)
+		})
+		if err != nil {
+			t.failFrom(jc, "archive", api.StateArchiving, readFrom(path, from), err, ws.app)
+			return errHandled
+		}
+	} else if err := t.logged(ws, "archive", api.StateArchiving, func(log io.Writer) error { return ws.tools.Archive(jc.Ctx, spec, log) }); err != nil {
 		return err
 	}
 	app, err := xcode.ArchivedApp(archive)
