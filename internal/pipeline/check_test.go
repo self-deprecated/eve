@@ -304,7 +304,7 @@ func TestCheckDoesNotShareAWarmSimulatorWithACheckStillRunning(t *testing.T) {
 	if _, _, err := st.Transition(context.Background(), running.ID, store.Transition{To: api.StateTesting}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UseWarmSimulator(context.Background(), simUDID, running.ID, time.Now()); err != nil {
+	if _, err := st.UseWarmSimulator(context.Background(), simUDID, running.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	j3 := nextCheck(t, st, j)
@@ -334,7 +334,7 @@ func TestCheckReplacesAWarmSimulatorItCannotReuse(t *testing.T) {
 		{"renamed", func(s *simctlSim, _ *store.Store, _ store.Job) { s.devices[0].name = "My test phone" }},
 		{"worn", func(_ *simctlSim, st *store.Store, j store.Job) {
 			for range simulator.WarmUses - 1 {
-				_ = st.UseWarmSimulator(context.Background(), simUDID, j.ID, time.Now())
+				_, _ = st.UseWarmSimulator(context.Background(), simUDID, j.ID, time.Now())
 			}
 		}},
 	} {

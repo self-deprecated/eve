@@ -313,3 +313,38 @@ func TestUnfinishedAndQueued(t *testing.T) {
 		t.Fatal(len(un))
 	}
 }
+
+func TestFinishedAtAndHasQueued(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "eve.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	at := time.UnixMilli(1_760_000_000_000)
+	st.SetClock(func() time.Time { return at })
+	queued := func(want bool) {
+		t.Helper()
+		if got, err := st.HasQueued(ctx); err != nil || got != want {
+			t.Fatalf("HasQueued %v, %v; want %v", got, err, want)
+		}
+	}
+	queued(false)
+	var ids []string
+	for _, to := range []api.State{api.StateSucceeded, api.StateTesting} {
+		j, _, err := st.CreateJob(ctx, Job{App: "driver", Verb: api.VerbCheck})
+		if err != nil {
+			t.Fatal(err)
+		}
+		queued(true)
+		if _, _, err := st.Transition(ctx, j.ID, Transition{To: to}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, j.ID)
+	}
+	queued(false)
+	got, err := st.FinishedAt(ctx, append(ids, "unknown"))
+	if err != nil || len(got) != 1 || !got[ids[0]].Equal(at) {
+		t.Fatalf("FinishedAt %v, %v: want only the finished job", got, err)
+	}
+}

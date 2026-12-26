@@ -43,12 +43,14 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
-			m.retire(ctx, tools, d)
+			m.retire(ctx, tools, d, job)
 			note = "replaced the warm Simulator (" + err.Error() + ") with a new one"
 			continue
 		}
-		if err := m.Store.UseWarmSimulator(ctx, d.UDID, job, m.now()); err != nil {
+		if got, err := m.Store.UseWarmSimulator(ctx, d.UDID, job, m.now()); err != nil {
 			return "", "", err
+		} else if !got {
+			continue // retired meanwhile
 		}
 		return d.UDID, fmt.Sprintf("reset the warm Simulator (check %d on it)", d.Uses+1), nil
 	}
@@ -63,7 +65,7 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 		return "", "", err
 	}
 	if err := tools.BootSimulator(ctx, id); err != nil {
-		m.retire(ctx, tools, store.Simulator{UDID: id, Name: name, JobID: job, Warm: key})
+		m.retire(ctx, tools, store.Simulator{UDID: id, Name: name, JobID: job, Warm: key}, job)
 		return "", "", err
 	}
 	return id, note, nil
@@ -132,28 +134,31 @@ func (m *Manager) Retire(ctx context.Context, tools xcode.Tools, id, job string)
 	}
 	for _, d := range ds {
 		if d.UDID == id && d.Warm != "" && d.JobID == job {
-			m.retire(ctx, tools, d)
+			m.retire(ctx, tools, d, job)
 		}
 	}
 }
 
 // retire releases d into the per-job lifecycle and shuts it down now when it can; otherwise the
-// sweep does, as for any released device. The caller holds the lifecycle lock.
-func (m *Manager) retire(ctx context.Context, tools xcode.Tools, d store.Simulator) {
+// sweep does, as for any released device. It leaves d alone, and reports false, while an
+// unfinished job other than job has it. The caller holds the lifecycle lock.
+func (m *Manager) retire(ctx context.Context, tools xcode.Tools, d store.Simulator, job string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.Settings.ShutdownWithin())
 	defer cancel()
 	now := m.now()
-	if err := m.Store.RetireWarmSimulator(ctx, d.UDID, now); err != nil {
-		return
+	if ok, err := m.Store.RetireWarmSimulator(ctx, d.UDID, job, now); err != nil || !ok {
+		return false
 	}
 	d.Warm, d.ReleasedAt = "", now
-	_ = m.shutdown(ctx, tools, d)
+	_ = m.shutdown(ctx, tools, d, job)
+	return true
 }
 
-// sweepWarm retires a warm device nobody has used for WarmIdle: far longer than any check runs,
-// so no check is using it.
-func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) {
-	if m.now().Sub(d.UsedAt) >= WarmIdle && !m.protected(d) {
-		m.retire(ctx, tools, d)
+// sweepWarm retires a warm device nobody has used for WarmIdle, unless its latest check is still
+// unfinished. It reports whether it did.
+func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) bool {
+	if m.now().Sub(d.UsedAt) < WarmIdle || m.protected(d) {
+		return false
 	}
+	return m.retire(ctx, tools, d, "")
 }

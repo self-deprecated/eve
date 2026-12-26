@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -118,6 +119,14 @@ func (r *rig) record(t *testing.T) store.Simulator {
 	return ds[0]
 }
 
+// end fails the rig's job: only then may the sweep stop its device.
+func (r *rig) end(t *testing.T) {
+	t.Helper()
+	if _, _, err := r.m.Store.Transition(context.Background(), r.job.ID, store.Transition{To: api.StateFailed}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (r *rig) sweep(t *testing.T) {
 	t.Helper()
 	if err := r.m.Sweep(context.Background(), r.tools); err != nil {
@@ -182,6 +191,13 @@ func TestRecoveryReleasesTerminalJobsDespiteStaleProcessGroupAndStartsFreshIdleP
 			}
 			r.now = r.now.Add(time.Millisecond)
 			r.sweep(t)
+			if !phase.Terminal() {
+				if len(r.shutdowns) != 0 {
+					t.Fatal("stopped the device of a job that will run again")
+				}
+				r.end(t)
+				r.sweep(t)
+			}
 			if !slices.Equal(r.shutdowns, []string{ownedID}) {
 				t.Fatal(r.shutdowns)
 			}
@@ -195,6 +211,7 @@ func TestFailedCleanupPersistsAndRetriesAfterIdle(t *testing.T) {
 	if err := r.m.Release(context.Background(), r.tools, ownedID); err == nil {
 		t.Fatal("expected shutdown failure")
 	}
+	r.end(t)
 	d := r.record(t)
 	if d.Settled || d.ReleasedAt.IsZero() || !strings.Contains(d.LastError, "CoreSimulator busy") {
 		t.Fatalf("%+v", d)
@@ -231,6 +248,7 @@ func TestBorrowLeaseSurvivesRestartAndExpiresAtDeadline(t *testing.T) {
 	if err := r.m.Release(ctx, r.tools, ownedID); err == nil {
 		t.Fatal("expected deferred job teardown")
 	}
+	r.end(t)
 	r.now = r.now.Add(30*time.Minute - time.Millisecond)
 	// Reopen as a new server; deadlines retain their original value, not a fresh TTL.
 	if err := r.m.Store.Close(); err != nil {
@@ -268,6 +286,7 @@ func TestRenewSetsFreshDeadlineWithoutStackingAndAppliesServerLimit(t *testing.T
 	if err := r.m.Release(ctx, r.tools, ownedID); err == nil {
 		t.Fatal("expected deferred job teardown")
 	}
+	r.end(t)
 	r.now = r.now.Add(20 * time.Minute)
 	until, err := r.m.Renew(ctx, ownedID, 40*time.Minute)
 	if err != nil || !until.Equal(r.now.Add(40*time.Minute)) || !until.After(first) {
@@ -310,6 +329,7 @@ func TestReleaseAlreadyIdleBorrowedDeviceDoesNotAddGrace(t *testing.T) {
 	if err := r.m.Release(ctx, r.tools, ownedID); err == nil {
 		t.Fatal("expected deferred job teardown")
 	}
+	r.end(t)
 	r.now = r.now.Add(20 * time.Minute)
 	if err := r.m.ReleaseLease(ctx, ownedID); err != nil {
 		t.Fatal(err)
@@ -329,6 +349,7 @@ func TestExpiredBorrowLeaseRetainsNormalIdleGrace(t *testing.T) {
 	if err := r.m.Release(ctx, r.tools, ownedID); err == nil {
 		t.Fatal("expected deferred job teardown")
 	}
+	r.end(t)
 	r.now = r.now.Add(time.Minute)
 	r.sweep(t)
 	if len(r.shutdowns) != 0 {
@@ -370,6 +391,7 @@ func TestReleaseBorrowLeaseEarlyPreservesJobAndIdleChecks(t *testing.T) {
 	if err := r.m.Release(ctx, r.tools, ownedID); err == nil {
 		t.Fatal("expected deferred job teardown")
 	}
+	r.end(t)
 	released := r.now
 	r.now = r.now.Add(5 * time.Minute)
 	if err := r.m.ReleaseLease(ctx, ownedID); err != nil {
@@ -412,6 +434,11 @@ func TestBorrowLeaseDoesNotDelayCrashRecoveryGrace(t *testing.T) {
 		t.Fatal("recovered job lease must release even during borrowing")
 	}
 	r.now = r.now.Add(30 * time.Minute)
+	r.sweep(t)
+	if len(r.shutdowns) != 0 {
+		t.Fatal("stopped the device of a job that will run again")
+	}
+	r.end(t)
 	r.sweep(t)
 	if !r.record(t).Settled {
 		t.Fatal("lease expiry added another idle grace after crash recovery")
@@ -580,6 +607,7 @@ func (r *rig) listings() int {
 func TestSettledDeviceIsDeletedOnceAfterDefaultGrace(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
+	r.end(t)
 	r.now = settled.Add(2*time.Hour - time.Millisecond)
 	listed := r.listings()
 	r.sweep(t)
@@ -608,6 +636,7 @@ func TestSettledDeviceIsDeletedOnceAfterDefaultGrace(t *testing.T) {
 func TestDeviceSettledByOlderServerIsDeletedAfterGrace(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
+	r.end(t)
 	db, err := sql.Open("sqlite", filepath.Join(r.m.DataDir, "eve.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -633,6 +662,7 @@ func TestDeleteAfterIsConfigurableAndIndependentOfIdleRetry(t *testing.T) {
 	zero, hour := config.Duration(0), config.Duration(time.Hour)
 	r.m.Settings = config.SimulatorSettings{IdleTimeout: &zero, DeleteAfter: &hour}
 	settled := r.settle(t)
+	r.end(t)
 	r.now = settled.Add(time.Hour)
 	r.sweep(t)
 	if !slices.Equal(r.deletes, []string{ownedID}) {
@@ -642,6 +672,7 @@ func TestDeleteAfterIsConfigurableAndIndependentOfIdleRetry(t *testing.T) {
 	r = newRig(t)
 	r.m.Settings = config.SimulatorSettings{DeleteAfter: &zero}
 	settled = r.settle(t)
+	r.end(t)
 	r.now = settled.Add(365 * 24 * time.Hour)
 	r.sweep(t)
 	if len(r.deletes) != 0 || !r.record(t).DeletedAt.IsZero() {
@@ -654,6 +685,7 @@ func TestDeletionKeepsDevicesAdoptedOrChangedAfterCleanup(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			r := newRig(t)
 			settled := r.settle(t)
+			r.end(t)
 			r.now = settled.Add(13 * time.Hour)
 			switch scenario {
 			case "booted now":
@@ -698,6 +730,7 @@ func TestDeviceAlreadyGoneEndsLifecycleWithoutCommand(t *testing.T) {
 func TestFailedDeletionIsReportedAndRetried(t *testing.T) {
 	r := newRig(t)
 	settled := r.settle(t)
+	r.end(t)
 	r.now = settled.Add(2 * time.Hour)
 	r.deleteError = true
 	if err := r.m.Sweep(context.Background(), r.tools); err == nil || !strings.Contains(err.Error(), "Unable to delete device") {
@@ -749,6 +782,11 @@ func TestSweepRetiresAWarmDeviceOnlyAfterItSatUnused(t *testing.T) {
 	}
 	r.now = r.now.Add(time.Minute)
 	r.sweep(t)
+	if d := r.record(t); len(r.shutdowns) != 0 || d.Warm == "" {
+		t.Fatalf("retired the device of an unfinished job: %v %+v", r.shutdowns, d)
+	}
+	r.end(t)
+	r.sweep(t)
 	d := r.record(t)
 	if !slices.Equal(r.shutdowns, []string{ownedID}) || d.Warm != "" || !d.Settled || d.ReleasedAt.IsZero() {
 		t.Fatalf("an unused warm device must be retired and shut down: %v %+v", r.shutdowns, d)
@@ -780,7 +818,7 @@ func TestRetireLeavesAWarmDeviceAnotherCheckHasTaken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.m.Store.UseWarmSimulator(context.Background(), ownedID, next.ID, r.now); err != nil {
+	if got, err := r.m.Store.UseWarmSimulator(context.Background(), ownedID, next.ID, r.now); err != nil || !got {
 		t.Fatal(err)
 	}
 	r.m.Retire(context.Background(), tools, ownedID, r.job.ID)
@@ -790,5 +828,108 @@ func TestRetireLeavesAWarmDeviceAnotherCheckHasTaken(t *testing.T) {
 	r.m.Retire(context.Background(), tools, ownedID, next.ID)
 	if d := r.record(t); !slices.Equal(r.shutdowns, []string{ownedID}) || d.Warm != "" {
 		t.Fatalf("its own check's Retire must retire it: %v %+v", r.shutdowns, d)
+	}
+}
+
+// A check that starts during a sweep gets its warm device after the device the sweep is on, not
+// after all of them; the next sweep does the rest.
+func TestSweepLetsAWaitingCheckInBetweenDevices(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	warm := "3A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"
+	devices := map[string]xcode.SimDevice{warm: {UDID: warm, Name: "eve-warm-x", State: "Booted"}}
+	if err := r.m.Store.RegisterWarmSimulator(ctx, warm, "eve-warm-x", r.job.ID, "iPhone iOS", r.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.m.Store.Transition(ctx, r.job.ID, store.Transition{To: api.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	// The rig's own device, and two more, are settled and due for deletion.
+	due := []string{ownedID, "4A8D25F8-B2D2-4E62-9CCE-A0A0C764B856", "5A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"}
+	for i, id := range due {
+		name := r.device.Name
+		if i > 0 {
+			name = "eve-due-" + id
+			if err := r.m.Store.RegisterSimulator(ctx, id, name, r.job.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		devices[id] = xcode.SimDevice{UDID: id, Name: name, State: "Shutdown"}
+		if err := r.m.Store.ReleaseSimulator(ctx, id, r.now); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.Store.SimulatorCleanup(ctx, id, true, "", r.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check, _, err := r.m.Store.CreateJob(ctx, store.Job{App: "test", Verb: api.VerbCheck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	deletes := 0
+	got := make(chan string, 1)
+	r.tools = xcode.Tools{Runner: &run.Fake{Handler: func(c run.Cmd) (string, int, error) {
+		if c.Name == "/usr/bin/plutil" {
+			return `{}`, 0, nil
+		}
+		switch c.Args[1] {
+		case "list":
+			mu.Lock()
+			defer mu.Unlock()
+			var ds []xcode.SimDevice
+			for _, d := range devices {
+				ds = append(ds, d)
+			}
+			b, _ := json.Marshal(map[string]any{"devices": map[string]any{"iOS": ds}})
+			return string(b), 0, nil
+		case "delete":
+			mu.Lock()
+			deletes++
+			first := deletes == 1
+			delete(devices, c.Args[2])
+			mu.Unlock()
+			if first { // a check starts now, and waits for the lock before the delete ends
+				go func() {
+					id, _, err := r.m.Warm(ctx, r.tools, "iPhone", "iOS", check.ID)
+					if err != nil {
+						t.Error(err)
+					}
+					got <- id
+				}()
+				for end := time.Now().Add(5 * time.Second); waiting.Load() == 0 && time.Now().Before(end); {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}
+		return "", 0, nil
+	}}}
+	r.sweep(t)
+	if id := <-got; id != warm {
+		t.Fatalf("the check got %s, want the warm device", id)
+	}
+	if deletes != 1 {
+		t.Fatalf("the sweep deleted %d devices while a check waited, want 1", deletes)
+	}
+	r.sweep(t)
+	if _, kept := devices[warm]; deletes != len(due) || !kept {
+		t.Fatalf("after the next sweep: %d deletes, devices %v", deletes, devices)
+	}
+}
+
+// A device belongs to a check or to cleanup, decided by one statement each: neither can take it
+// from the other, lock or no lock.
+func TestAWarmDeviceGoesToACheckOrToCleanupNeverBoth(t *testing.T) {
+	r := newRig(t, true)
+	ctx := context.Background()
+	if ok, err := r.m.Store.RetireWarmSimulator(ctx, ownedID, "", r.now); err != nil || ok {
+		t.Fatal("cleanup took an unfinished job's device", err)
+	}
+	r.end(t)
+	if ok, err := r.m.Store.RetireWarmSimulator(ctx, ownedID, "", r.now); err != nil || !ok {
+		t.Fatal("cleanup must get an ended job's device", err)
+	}
+	if ok, err := r.m.Store.UseWarmSimulator(ctx, ownedID, r.job.ID, r.now); err != nil || ok {
+		t.Fatal("a check got a retired device", err)
 	}
 }
