@@ -147,7 +147,7 @@ type workspace struct {
 	xcconfig   string
 	tree       *incremental.Tree // the source beside the derived data; nil: src is jobs/<id>/src
 	inputs     []byte            // what else the build depends on (tree.Ready)
-	unprepared bool // exec.skipPrepare: no XcodeGen, no pre, and project is not looked for
+	unprepared bool              // exec.skipPrepare: no XcodeGen, no pre, and project is not looked for
 }
 
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
