@@ -525,8 +525,10 @@ session is many short commands in a row, and preparing for each took most of its
 stays: a fresh copy of the source, the Xcode pin, secrets for redaction. Every other command sees
 a prepared workspace. Eve does not keep a prepared workspace for the next exec instead, because it
 can't tell when that is safe: `pre` may start a server or write outside the workspace, and what it
-builds (SwiftPM's `.build`, Pods) can hold the absolute path of the job it was made in. Reuse
-would need a promise from the repo too, plus kept copies to expire; this promise is simpler.
+builds can hold the absolute path of the job it was made in. Measured: after `pre: [swift build]`,
+the same build in an APFS clone of the workspace failed, as SwiftPM's module cache was "compiled
+with module cache path" of the first job. Reuse would need a promise from the repo too, plus kept
+copies to expire; this promise is simpler.
 
 Artifacts may be directories: ScreenGate's screenshots are `current/` and `mockups/`. Each
 top-level entry of `$EVE_ARTIFACTS` is one artifact (`result.artifacts`, directories with a
