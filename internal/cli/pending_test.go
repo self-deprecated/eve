@@ -73,26 +73,21 @@ func succeeded(w http.ResponseWriter, id string) {
 }
 
 // countingWriter records each version of the ledger it sees, at every write to stdout and look.
-// Versions stay open so that no inode is reused.
+// It closes the file each time: Windows can't replace one that is open.
 type countingWriter struct {
 	bytes.Buffer
 	t        *testing.T
-	versions []*os.File
+	versions []string
 }
 
 func (w *countingWriter) look() {
-	f, err := os.Open(ledger.Default().Path)
+	b, err := os.ReadFile(ledger.Default().Path)
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	w.t.Cleanup(func() { _ = f.Close() })
-	now, _ := f.Stat()
-	if n := len(w.versions); n > 0 {
-		if was, _ := w.versions[n-1].Stat(); os.SameFile(was, now) {
-			return
-		}
+	if n := len(w.versions); n == 0 || w.versions[n-1] != string(b) {
+		w.versions = append(w.versions, string(b))
 	}
-	w.versions = append(w.versions, f)
 }
 
 func (w *countingWriter) Write(p []byte) (int, error) {
