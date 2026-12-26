@@ -147,6 +147,7 @@ type workspace struct {
 	xcconfig   string
 	tree       *incremental.Tree // the source beside the derived data; nil: src is jobs/<id>/src
 	inputs     []byte            // what else the build depends on (tree.Ready)
+	unprepared bool // exec.skipPrepare: no XcodeGen, no pre, and project is not looked for
 }
 
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
@@ -232,6 +233,12 @@ func (d *Deps) prepareAt(jc *queue.JobCtx, sel xcode.Selected, tree *incremental
 		if sel.Version != "" {
 			ws.inputs, _ = json.Marshal([]any{sel.DeveloperDir, sel.Version, app, settings, d.Config.Path, d.Config.Xcode})
 		}
+	}
+
+	if j.Verb == api.VerbExec && repo.Exec.SkipsPrepare(j.Request.Options.Command) {
+		ws.unprepared = true
+		jc.Note("skipping XcodeGen and pre (exec.skipPrepare in eve.yml)")
+		return ws, nil
 	}
 
 	if repo.Project.Xcodegen != "" {

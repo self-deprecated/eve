@@ -95,6 +95,11 @@
   go after a week unused, or with less than 20 GB free.
 - Script phases see `EVE_JOB`, the job's id.
 - `jobs/<id>/src` no longer exists for `check` and `device`.
+### Quick exec commands
+- `exec.skipPrepare` in eve.yml lists commands that need no generated project (a click on the
+  phone, a screenshot). They run as soon as the source is unpacked, without XcodeGen and `pre`,
+  which every exec otherwise repeats. Unlisted commands are prepared as before. Update the server
+  and clients before adding the key: older ones refuse an eve.yml with a key they don't know.
 
 ### Uploads unpacked once
 - An upload is unpacked straight into the job's workspace. It used to be unpacked, then copied: a

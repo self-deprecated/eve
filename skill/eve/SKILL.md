@@ -121,6 +121,10 @@ few minutes (server `device.hold`, default 5m): submit your next phone step (ano
 check, a few clicks) within that and it goes before other checkouts'. Nothing to release. After
 `device` it stays yours for a minute only: submit an `exec` on the app you installed right away.
 
+Each exec runs XcodeGen and `pre` first. For a quick command that needs nothing they make (a
+click, a screenshot), list its first words under `exec.skipPrepare` in eve.yml, e.g.
+`exec: {skipPrepare: [ios/click.sh]}`.
+
 `eve apps --json` lists the `Verbs` each app allows, and `submit` refuses any other verb with
 exit 64 before uploading anything.
 

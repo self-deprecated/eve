@@ -32,8 +32,9 @@ func NewExec(d *Deps) *Exec {
 // artifactName is what the server will serve (the same rule as its artifact route).
 var artifactName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$`)
 
-// Run prepares the workspace (XcodeGen and pre commands included), then runs the command. A
-// restart runs it again from the start.
+// Run prepares the workspace (XcodeGen and pre commands included, unless eve.yml's
+// exec.skipPrepare names the command), then runs the command. A restart runs it again from the
+// start.
 func (e *Exec) Run(jc *queue.JobCtx) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
@@ -96,8 +97,11 @@ func (e *Exec) Run(jc *queue.JobCtx) error {
 			Class: "exec.failed", By: "rules", Summary: runErr.Error(), Excerpt: lastLines(b, 20),
 			Log: fmt.Sprintf("eve logs %s --phase exec", jc.Job.ID),
 		}
+		if ws.unprepared {
+			f.Hint = "It ran without XcodeGen and pre: if it needs what they make, take it out of exec.skipPrepare in eve.yml."
+		}
 		if len(names) > 0 {
-			f.Hint = "Artifacts written before it failed are kept: eve artifacts " + jc.Job.ID
+			f.Hint = strings.TrimSpace(f.Hint + " Artifacts written before it failed are kept: eve artifacts " + jc.Job.ID)
 		}
 		return jc.FailWith(f, keep)
 	}
