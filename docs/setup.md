@@ -115,6 +115,7 @@ eve applies retention at most hourly and never touches unfinished jobs:
 ~/.local/share/eve/
   eve.db                          SQLite (WAL): jobs, events, outbox, build numbers, tokens
   sources/<sha256>.tar.zst        uploads, content-addressed
+  latest-build-<ASC app id>.json  highest build number seen; safe to delete
   derived/<app>/<verb>/           DerivedData
   jobs/<id>/                      workspace, logs/, artifacts/, bundle manifest
   tools/                          pinned, checksum-verified XcodeGen

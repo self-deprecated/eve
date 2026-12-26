@@ -47,6 +47,12 @@
   that wants a Simulator during a sweep waits for the device the sweep is on, not for all.
 - Retention looks up only the jobs whose directories still exist, not every job ever finished.
 - A job queued while `eve run` has the build Mac starts within about 0.2 s of its end, not up to 5 s.
+### Build-number lookup reads only new builds
+- A TestFlight job read every build the app has in App Store Connect to find the highest build
+  number. Now only the first lookup does; it leaves a mark in the data directory, and later ones
+  read newest uploads first, usually one request. If Apple's total does not match the mark, or
+  the mark is missing or damaged, eve reads every build again.
+- Jobs for apps with more than 10,000 builds no longer fail with `asc.error` at the page cap.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
