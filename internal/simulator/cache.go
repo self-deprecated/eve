@@ -62,31 +62,3 @@ func (m *Manager) buildCache(ctx context.Context, tools xcode.Tools, runtimes []
 	}
 	return tools.UpdateDyldCache(ctx, id)
 }
-
-// EnsureCacheWhileIdle does what EnsureCache does for the newest iOS, before a check needs it, if
-// checks use Simulators here at all. It reports false, having done nothing, while a job is queued
-// or running.
-func (m *Manager) EnsureCacheWhileIdle(ctx context.Context, tools xcode.Tools, say func(string)) bool {
-	jobs, err := m.Store.Unfinished(ctx)
-	if err != nil {
-		return false
-	}
-	for _, j := range jobs {
-		if !j.State.Parked() {
-			return false
-		}
-	}
-	if ds, err := m.Store.Simulators(ctx); err != nil || len(ds) == 0 {
-		return err == nil
-	}
-	look, stop := context.WithTimeout(ctx, time.Minute)
-	runtimes, err := tools.Runtimes(look)
-	stop()
-	if err != nil {
-		return true
-	}
-	if id, _, err := xcode.PickSimulator(runtimes, ""); err == nil {
-		m.EnsureCache(ctx, tools, runtimes, id, say)
-	}
-	return true
-}

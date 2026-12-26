@@ -124,11 +124,11 @@ func TestAnUnknownCacheStateChangesNothing(t *testing.T) {
 func TestTheCacheIsBuiltAheadOnlyWhenIdleAndOfUse(t *testing.T) {
 	c, tools, _ := newCacheMac(t)
 	r := newRig(t) // its job is testing
-	if r.m.EnsureCacheWhileIdle(context.Background(), tools, c.say) || c.updates != 0 {
+	if done, _ := r.m.WhileIdle(context.Background(), tools, c.say); done || c.updates != 0 {
 		t.Fatalf("built beside a running job: %d", c.updates)
 	}
 	r.end(t)
-	if !r.m.EnsureCacheWhileIdle(context.Background(), tools, c.say) || c.updates != 1 {
+	if done, err := r.m.WhileIdle(context.Background(), tools, c.say); !done || err != nil || c.updates != 1 {
 		t.Fatalf("%d builds once idle, want 1", c.updates)
 	}
 }

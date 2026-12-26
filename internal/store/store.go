@@ -151,6 +151,10 @@ var migrations = []string{
 	`CREATE INDEX jobs_unfinished ON jobs(created_at) WHERE state NOT IN
 		('succeeded','failed','rejected','needs_human','unavailable','cancelled','interrupted')`,
 	`CREATE INDEX outbox_job ON outbox(job_id)`, // OutboxForJob; an index ends in the rowid, here id
+	// warm outlives the sharing here: it says which device the last checks used.
+	`ALTER TABLE simulators ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+	`UPDATE simulators SET kind=warm`,
+	`ALTER TABLE simulators ADD COLUMN prepared_at INTEGER NOT NULL DEFAULT 0`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

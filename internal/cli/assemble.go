@@ -107,6 +107,14 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 		}
 	}
 
+	q.Prepare = func(ctx context.Context) bool {
+		done, err := sys.simulators().WhileIdle(ctx, sys.tools(), func(msg string) { log.Info(msg) })
+		if err != nil && ctx.Err() == nil {
+			log.Warn("no Simulator prepared for the next check", "err", err)
+		}
+		return done
+	}
+
 	bridgeTools := xcode.Tools{Runner: deps.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
 	sys.Bridge = &bridge.Manager{
 		DataDir: cfg.DataDir, Settings: cfg.Device.Bridge, Runner: deps.Runner, Log: log,
@@ -220,23 +228,6 @@ func findTailscale(extra []string) (string, error) {
 func fileExecutable(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0
-}
-
-// KeepSimulatorCache builds a missing dyld shared cache before a check needs it: at start, then once
-// an hour, when no job is queued or running.
-func (s *System) KeepSimulatorCache(ctx context.Context) {
-	m := s.simulators()
-	for {
-		next := time.Minute
-		if m.EnsureCacheWhileIdle(ctx, s.tools(), func(msg string) { s.Log.Info(msg) }) {
-			next = time.Hour
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(next):
-		}
-	}
 }
 
 func (s *System) simulators() *simulator.Manager {

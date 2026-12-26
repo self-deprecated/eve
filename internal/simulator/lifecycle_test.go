@@ -775,6 +775,8 @@ func TestPassedJobsDeviceIsDeletedWithoutGrace(t *testing.T) {
 
 func TestSweepRetiresAWarmDeviceOnlyAfterItSatUnused(t *testing.T) {
 	r := newRig(t, true)
+	off := config.Duration(0) // else one stays for the next check
+	r.m.Settings.PrepareWithin = &off
 	r.now = r.now.Add(WarmIdle - time.Minute)
 	r.sweep(t)
 	if d := r.record(t); len(r.shutdowns) != 0 || d.Warm == "" || d.Settled {

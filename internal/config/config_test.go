@@ -227,6 +227,25 @@ func TestSimulatorLifecycleConfiguration(t *testing.T) {
 	}
 }
 
+func TestPrepareWithin(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		want    time.Duration
+		invalid bool
+	}{
+		{"", 6 * time.Hour, false},
+		{"simulators: {prepareWithin: 24h}\n", 24 * time.Hour, false},
+		{"simulators: {prepareWithin: 0s}\n", 0, false},
+		{"simulators: {idleTimeout: 0s, deleteAfter: 0s}\n", 0, false}, // nothing would stop the device
+		{"simulators: {prepareWithin: -1s}\n", 0, true},
+	} {
+		s, err := LoadServer(writeFile(t, t.TempDir(), "server.yml", "team: T\napps: {}\n"+tc.body))
+		if (err != nil) != tc.invalid || err == nil && s.Simulators.PrepareFor() != tc.want {
+			t.Errorf("%q: %v, %v", tc.body, s, err)
+		}
+	}
+}
+
 func TestSlotsAndPhoneHold(t *testing.T) {
 	for _, tc := range []struct {
 		body    string

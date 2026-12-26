@@ -259,6 +259,83 @@ func (t Tools) BootSimulator(ctx context.Context, id string) error {
 	return nil
 }
 
+// StartSimulator begins to boot a device; AwaitBoot waits for it.
+func (t Tools) StartSimulator(ctx context.Context, id string) error {
+	return t.simctl(ctx, nil, "boot", id)
+}
+
+// Background moves one of this user's processes, and what it starts from then on, into macOS's
+// background band, where any other work goes before it, or out of it. A variable for tests.
+var Background = background
+
+// SetSimulatorBackground does that to a whole booted device: to its launchd_sim, which every process
+// in it comes from, and to those already there.
+func (t Tools) SetSimulatorBackground(ctx context.Context, id string, on bool) error {
+	for pass := range 2 { // the second for what was started during the first
+		var out bytes.Buffer
+		res, err := t.Runner.Run(ctx, run.Cmd{Name: "/bin/ps", Args: []string{"-axwwo", "pid=,ppid=,command="}, Env: t.Env, Stdout: &out, Stderr: io.Discard, Timeout: 30 * time.Second})
+		if err != nil {
+			return err
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("ps exited %d", res.ExitCode)
+		}
+		children := map[int][]int{}
+		var device []int
+		for line := range strings.Lines(out.String()) {
+			var pid, parent int
+			if n, _ := fmt.Sscan(line, &pid, &parent); n < 2 {
+				continue
+			}
+			children[parent] = append(children[parent], pid)
+			if strings.Contains(line, "launchd_sim ") && strings.Contains(line, "/"+id+"/") {
+				device = append(device, pid)
+			}
+		}
+		if len(device) == 0 && pass == 0 {
+			return fmt.Errorf("found no launchd_sim of Simulator %s", id)
+		}
+		for i := 0; i < len(device); i++ {
+			if err := Background(device[i], on); err != nil {
+				return fmt.Errorf("priority of process %d of Simulator %s: %w", device[i], id, err)
+			}
+			device = append(device, children[device[i]]...)
+			delete(children, device[i]) // each process once, whatever ps says
+		}
+	}
+	return nil
+}
+
+// AwaitBoot waits until a device has booted, and boots it if nobody has yet.
+func (t Tools) AwaitBoot(ctx context.Context, id string, limit time.Duration) error {
+	boot, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return t.simctl(boot, nil, "bootstatus", id, "-b")
+}
+
+// Strain says why this Mac should not carry an idle Simulator now: macOS reports memory pressure,
+// or it runs on battery. It is empty if neither holds or neither can be told.
+func (t Tools) Strain(ctx context.Context) string {
+	ask := func(name string, args ...string) string {
+		var out bytes.Buffer
+		res, err := t.Runner.Run(ctx, run.Cmd{Name: name, Args: args, Env: t.Env, Stdout: &out, Stderr: io.Discard, Timeout: 10 * time.Second})
+		if err != nil || res.ExitCode != 0 {
+			return ""
+		}
+		return out.String()
+	}
+	// The pressure level is 1 for normal, 2 for a warning, 4 for critical.
+	pressure := 0
+	_, _ = fmt.Sscan(ask("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"), &pressure)
+	switch {
+	case pressure > 1:
+		return "memory pressure"
+	case strings.Contains(ask("/usr/bin/pmset", "-g", "batt"), "'Battery Power'"):
+		return "on battery"
+	}
+	return ""
+}
+
 var udid = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 
 // ShutdownSimulator preserves the device's installed apps and data.

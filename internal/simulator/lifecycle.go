@@ -156,7 +156,7 @@ func (m *Manager) Sweep(ctx context.Context, tools xcode.Tools) error {
 			continue
 		}
 		if d.Warm != "" {
-			acted = m.sweepWarm(ctx, tools, d) || acted
+			acted = m.sweepWarm(ctx, tools, d, ds) || acted
 			continue
 		}
 		if d.Settled {

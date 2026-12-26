@@ -30,6 +30,10 @@ type Simulator struct {
 	Warm            string    `json:"warm,omitempty"` // "<device type> <runtime>"
 	Uses            int       `json:"uses,omitempty"`
 	UsedAt          time.Time `json:"usedAt"`
+	Kind            string    `json:"kind,omitempty"` // Warm, kept after the device retires
+	// PreparedAt is when the server began to boot a warm device ahead of the next check; zero
+	// once a check has it. Until then nobody may have waited for that boot to end.
+	PreparedAt time.Time `json:"preparedAt"`
 }
 
 func (s *Store) RegisterSimulator(ctx context.Context, id, name, job string) error {
@@ -39,7 +43,21 @@ func (s *Store) RegisterSimulator(ctx context.Context, id, name, job string) err
 
 // RegisterWarmSimulator records a new warm device for its first check, before it boots.
 func (s *Store) RegisterWarmSimulator(ctx context.Context, id, name, job, warm string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO simulators (udid,name,job_id,warm,uses,used_at) VALUES (?,?,?,?,1,?)`, id, name, job, warm, ms(at))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO simulators (udid,name,job_id,warm,kind,uses,used_at) VALUES (?,?,?,?,?,1,?)`, id, name, job, warm, warm, ms(at))
+	return err
+}
+
+// RegisterPreparedSimulator records a new warm device no check has used yet, before it boots.
+// job is the last check that used a device of its kind.
+func (s *Store) RegisterPreparedSimulator(ctx context.Context, id, name, job, warm string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO simulators (udid,name,job_id,warm,kind,prepared_at) VALUES (?,?,?,?,?,?)`, id, name, job, warm, warm, ms(at))
+	return err
+}
+
+// SetSimulatorPrepared records that a warm device is being booted ahead of the next check, or,
+// with a zero time, that it no longer is.
+func (s *Store) SetSimulatorPrepared(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE simulators SET prepared_at=? WHERE udid=? AND warm<>''`, ms(at), id)
 	return err
 }
 
@@ -47,7 +65,7 @@ func (s *Store) RegisterWarmSimulator(ctx context.Context, id, name, job, warm s
 // the device was retired meanwhile. Only warm devices are handed out and only retired ones are
 // shut down or deleted, so each device goes one way or the other, whatever runs at once.
 func (s *Store) UseWarmSimulator(ctx context.Context, id, job string, at time.Time) (bool, error) {
-	return changed(s.db.ExecContext(ctx, `UPDATE simulators SET job_id=?,uses=uses+1,used_at=? WHERE udid=? AND warm<>''`, job, ms(at), id))
+	return changed(s.db.ExecContext(ctx, `UPDATE simulators SET job_id=?,uses=uses+1,used_at=?,prepared_at=0 WHERE udid=? AND warm<>''`, job, ms(at), id))
 }
 
 // RetireWarmSimulator stops sharing a warm device and releases it for shutdown and deletion, on
@@ -67,7 +85,7 @@ func changed(r sql.Result, err error) (bool, error) {
 }
 
 func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT udid,name,job_id,released_at,settled,settled_at,deleted_at,protected,lease_until,last_attempt_at,last_error,warm,uses,used_at FROM simulators ORDER BY last_attempt_at,udid`)
+	rows, err := s.db.QueryContext(ctx, `SELECT udid,name,job_id,released_at,settled,settled_at,deleted_at,protected,lease_until,last_attempt_at,last_error,warm,uses,used_at,kind,prepared_at FROM simulators ORDER BY last_attempt_at,udid`)
 	if err != nil {
 		return nil, err
 	}
@@ -75,8 +93,8 @@ func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
 	out := []Simulator{}
 	for rows.Next() {
 		var d Simulator
-		var released, settledAt, deletedAt, attempted, until, used int64
-		if err := rows.Scan(&d.UDID, &d.Name, &d.JobID, &released, &d.Settled, &settledAt, &deletedAt, &d.LegacyProtected, &until, &attempted, &d.LastError, &d.Warm, &d.Uses, &used); err != nil {
+		var released, settledAt, deletedAt, attempted, until, used, prepared int64
+		if err := rows.Scan(&d.UDID, &d.Name, &d.JobID, &released, &d.Settled, &settledAt, &deletedAt, &d.LegacyProtected, &until, &attempted, &d.LastError, &d.Warm, &d.Uses, &used, &d.Kind, &prepared); err != nil {
 			return nil, err
 		}
 		d.ReleasedAt = fromMS(released)
@@ -85,6 +103,7 @@ func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {
 		d.LastAttemptAt = fromMS(attempted)
 		d.LeaseUntil = fromMS(until)
 		d.UsedAt = fromMS(used)
+		d.PreparedAt = fromMS(prepared)
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -133,9 +152,10 @@ func (s *Store) SimulatorDeletion(ctx context.Context, id string, deleted bool, 
 
 var ErrSimulatorSettled = errors.New("Simulator cleanup already settled; only devices awaiting Eve cleanup can be leased")
 
-// RenewSimulator converts legacy pins explicitly and never rearms settled cleanup.
+// RenewSimulator converts legacy pins explicitly and never rearms settled cleanup. A borrowed
+// device no longer counts as prepared: the next check must reset it.
 func (s *Store) RenewSimulator(ctx context.Context, id string, until time.Time) error {
-	r, err := s.db.ExecContext(ctx, `UPDATE simulators SET protected=0,lease_until=? WHERE udid=? AND settled=0`, ms(until), id)
+	r, err := s.db.ExecContext(ctx, `UPDATE simulators SET protected=0,lease_until=?,prepared_at=0 WHERE udid=? AND settled=0`, ms(until), id)
 	if err != nil {
 		return err
 	}
