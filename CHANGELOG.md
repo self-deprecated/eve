@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Checks without tests build for one architecture
+- On an Apple silicon build Mac, a check without `check.test` builds for arm64 only. It used to
+  compile everything twice, the second time for Intel Simulators. An app with a target that
+  excludes arm64 is built for every architecture, as before; `check.allArchs: true` in eve.yml asks
+  for that directly (it needs a server that knows the key).
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
