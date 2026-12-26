@@ -157,10 +157,8 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	if err := os.MkdirAll(jc.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(ws.src); err != nil {
-		if err := d.materialize(jc, ws.src); err != nil {
-			return nil, err
-		}
+	if err := d.materialize(jc, ws.src); err != nil {
+		return nil, err
 	}
 	repo, err := config.LoadRepo(ws.src)
 	if err != nil {
@@ -251,26 +249,45 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	return ws, nil
 }
 
+// materialize puts the job's source at dst unless a previous run already did. The tree is built
+// beside dst and renamed, so a crash part-way never leaves a partial dst.
 func (d *Deps) materialize(jc *queue.JobCtx, dst string) error {
+	// Older servers unpacked an upload into "unpacked", then copied it to dst in place: a job they
+	// left may have a partial dst, but unpacked was renamed into place, so it is whole.
+	if unpacked := filepath.Join(jc.Dir, "unpacked"); dirExists(unpacked) {
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		return os.Rename(unpacked, dst)
+	}
+	if dirExists(dst) {
+		return nil
+	}
+	tmp := dst + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
 	req := jc.Job.Request.Source
 	switch {
 	case req.SHA256 != "":
-		unpacked := filepath.Join(jc.Dir, "unpacked")
-		if _, err := os.Stat(unpacked); err != nil {
-			tmp := unpacked + ".tmp"
+		if err := d.Sources.Extract(req.SHA256, tmp); err != nil {
 			_ = os.RemoveAll(tmp)
-			if err := d.Sources.Extract(req.SHA256, tmp); err != nil {
-				return d.configErr(jc, "unpacking the source: "+err.Error())
-			}
-			if err := os.Rename(tmp, unpacked); err != nil {
-				return err
-			}
+			return d.configErr(jc, "unpacking the source: "+err.Error())
 		}
-		return d.Sources.Clone(unpacked, dst)
 	case req.Path != "":
-		return d.Sources.Clone(req.Path, dst)
+		if err := d.Sources.Clone(req.Path, tmp); err != nil {
+			_ = os.RemoveAll(tmp)
+			return err
+		}
+	default:
+		return d.configErr(jc, "the job has no source")
 	}
-	return d.configErr(jc, "the job has no source")
+	return os.Rename(tmp, dst)
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
 }
 
 func findProject(dir string, repo *config.Repo) (string, error) {

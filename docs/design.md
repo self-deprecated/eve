@@ -117,7 +117,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
  │ agent skill          │                     │  ├─ API (net/http), bearer tokens            │
  └──────────────────────┘                     │  ├─ store (SQLite WAL: jobs, events, outbox) │
           ▲                                   │  ├─ worker (one job, own process group)      │
-          │ (optional human webhook)          │  │   ├─ source: verified tar.zst, APFS clone  │
+          │ (optional human webhook)          │  │   ├─ source: verified tar.zst, unpacked    │
           └───────────────────────────────────│  │   ├─ pipeline: testflight | device | check │
                                               │  │   └─ asc: reconcile, process, distribute   │
                                               │  ├─ watcher (ASC processing, off the worker) │
@@ -187,7 +187,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
   latest-build-<ASC app id>.json  what the last complete build-number lookup covered (§6.3); safe to delete
   derived/<app>/<verb>/           persistent DerivedData per app and verb
-  jobs/<id>/                      workspace (APFS clone), logs/, artifacts/, secrets.xcconfig (0600),
+  jobs/<id>/                      workspace (src/), logs/, artifacts/, secrets.xcconfig (0600),
                                   bundle-manifest.json.zst (every file in the .app with its size);
                                   the baselines table points at the last accepted one per app (§6.7)
   tools/xcodegen-<ver>/           pinned, sha256-verified tools
@@ -391,8 +391,11 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
 - **Extraction is hostile-input safe:** reject absolute paths, `..`, device files and symlinks that
   resolve outside the root; caps of 2 GiB decompressed, 200k entries, 1 GiB per file; the server
   re-checks the excluded secret patterns.
-- The workspace is an APFS clone of the unpacked source.
-- `--path DIR` builds an existing checkout in place, accepted only from the owner token on Quartz.
+- An upload is unpacked once, into `jobs/<id>/src.tmp`, then renamed to `src`, the workspace. A
+  crash therefore never leaves a partial `src`: a resumed job (§5.5) reuses `src` if it exists, and
+  otherwise clears `src.tmp` and starts again.
+- `--path DIR` builds a clone of an existing checkout (APFS copy-on-write, else a copy; also by way
+  of `src.tmp`), accepted only from the owner token on Quartz.
 
 ### 6.2 Common preparation
 

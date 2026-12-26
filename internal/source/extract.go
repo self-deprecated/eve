@@ -90,7 +90,7 @@ func Extract(r io.Reader, dest string, lim Limits) error {
 	}
 	defer ar.zr.Close()
 
-	x := extractor{dest: dest, lim: lim, links: map[string]string{}}
+	x := extractor{dest: dest, lim: lim, links: map[string]string{}, buf: make([]byte, 32<<10)}
 	for {
 		hdr, err := ar.Next()
 		if errors.Is(err, io.EOF) {
@@ -154,6 +154,7 @@ type extractor struct {
 	entries int
 	total   int64
 	links   map[string]string // deferred symlinks: rel → target
+	buf     []byte            // shared by every file's copy
 }
 
 func (x *extractor) entry(tr *tar.Reader, hdr *tar.Header) error {
@@ -166,7 +167,7 @@ func (x *extractor) entry(tr *tar.Reader, hdr *tar.Header) error {
 	case tar.TypeDir:
 		return mkdir(target, name)
 	case tar.TypeReg:
-		return writeFile(tr, target, name, hdr)
+		return writeFile(tr, target, name, hdr, x.buf)
 	}
 	return nil // a symlink: finishLinks creates it
 }
@@ -242,7 +243,7 @@ func mkdir(target, name string) error {
 	return nil
 }
 
-func writeFile(r io.Reader, target, name string, hdr *tar.Header) error {
+func writeFile(r io.Reader, target, name string, hdr *tar.Header, buf []byte) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return refuse(ErrUnsafePath, name, err.Error())
 	}
@@ -255,7 +256,8 @@ func writeFile(r io.Reader, target, name string, hdr *tar.Header) error {
 	if err != nil {
 		return refuse(ErrUnsafePath, name, err.Error())
 	}
-	n, err := io.Copy(f, r)
+	// Hiding f.ReadFrom makes CopyBuffer use buf; ReadFrom would allocate a buffer per file.
+	n, err := io.CopyBuffer(struct{ io.Writer }{f}, r, buf)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
