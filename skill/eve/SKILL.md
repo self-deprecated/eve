@@ -118,7 +118,8 @@ A command that uses the paired iPhone (CarPlay, on-device tests) needs `--phone`
 repo's eve.yml lists the script under `exec.phone`: only one job at a time gets the phone, and a
 phone job waits for it while others run. When your phone job ends, the phone stays yours for a
 few minutes (server `device.hold`, default 5m): submit your next phone step (another CarPlay
-check, a few clicks) within that and it goes before other checkouts'. Nothing to release.
+check, a few clicks) within that and it goes before other checkouts'. Nothing to release. After
+`device` it stays yours for a minute only: submit an `exec` on the app you installed right away.
 
 `eve apps --json` lists the `Verbs` each app allows, and `submit` refuses any other verb with
 exit 64 before uploading anything.

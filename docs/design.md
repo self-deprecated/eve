@@ -333,7 +333,9 @@ What jobs running at once must not share:
   have the phone is passed over, not waited on, so Simulator jobs behind it still start. When a
   phone job ends, the phone stays with its checkout for `device.hold` (default 5 minutes): a
   CarPlay session is several jobs (a check run, then clicks and screenshots), and another
-  checkout's job in between would break it. The hold lives in memory; a restart drops it.
+  checkout's job in between would break it. A `device` job starts no session, so after one the hold
+  is at most a minute: enough to see the result and submit an exec for the app just installed. It
+  never shortens a hold the checkout already has. The hold lives in memory; a restart drops it.
 
 There is no lock to take or release: a job says what it needs, and the queue is the wait. An
 agent that dies mid-session costs other checkouts at most the hold.

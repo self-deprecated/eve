@@ -96,7 +96,8 @@
   script listed in eve.yml's `exec.phone` (CarPlay, on-device tests). A phone job waits for the
   phone while others pass it. After one ends, the same checkout keeps the phone for
   `device.hold` (default 5m), so its next phone job (another CarPlay step, a few clicks) goes
-  before other checkouts'; nothing to lock or release.
+  before other checkouts'; nothing to lock or release. After a `device` job, which starts no
+  session, it keeps the phone for a minute at most.
 - The server holds the host lock while any job runs and gives it up when idle, as before, so
   `eve run` and the server never build at once. Simulator cleanup runs while slots are busy and
   leaves running jobs' devices alone.
