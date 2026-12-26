@@ -51,7 +51,7 @@ apps:
 #   bundleId: "com.example.{app}"  # required; {app} is the app's name from eve.yml
 #   testflight: {group: Internal}  # any key an apps: entry takes, shared by every other app
 
-# slots: 2                         # jobs that run at once; each has its own derived data and Simulator
+# slots: 2                         # jobs that run at once, never sharing derived data or a Simulator
 # device:
 #   default: "Sam’s iPhone"        # default phone for every app
 #   hold: 5m                       # the phone stays with the checkout whose phone job just ended; 0s: no hold

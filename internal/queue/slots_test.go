@@ -37,7 +37,7 @@ func (g *gate) pipeline() Pipeline {
 	return fakePipeline{run: func(jc *JobCtx) error {
 		id := jc.Job.ID
 		g.mu.Lock()
-		g.running[id], g.slots[id] = true, jc.Slot
+		g.running[id], g.slots[id] = true, jc.derived
 		g.most = max(g.most, len(g.running))
 		g.mu.Unlock()
 		select {
@@ -192,7 +192,7 @@ func TestDerivedDataIsPerSlot(t *testing.T) {
 	j := store.Job{ID: "j1", App: "driver"}
 	for slot, want := range []string{"check", "check-2", "check-3"} {
 		jc := q.newJobCtx(context.Background(), j)
-		jc.Slot = slot
+		jc.derived = slot
 		if got := jc.DerivedData(api.VerbCheck); got != filepath.Join(q.DataDir, "derived", "driver", want) {
 			t.Errorf("slot %d: %s", slot, got)
 		}

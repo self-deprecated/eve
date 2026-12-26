@@ -185,7 +185,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
   eve.db                          SQLite (WAL): jobs, events, outbox, build_numbers, tokens
   eve.lock                        flock shared by `serve` and `eve run` for the allocator and worker
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
-  derived/<app>/<verb>/           persistent DerivedData per app and verb (and slot, §5.6)
+  derived/<app>/<verb>/           persistent DerivedData per app and verb (-2 … for jobs at once, §5.6)
   derived/<app>/<verb>.work/      check, device: the source tree it was last built from (src/), and
                                   what eve knows about the pair (state.json)
   jobs/<id>/                      workspace (src/), logs/, artifacts/, secrets.xcconfig (0600),
@@ -198,7 +198,7 @@ Retention (the worker applies it at most hourly; unfinished jobs are never touch
 a job ends, its directory keeps only `logs/`, `artifacts/` and its bundle manifest (the workspace,
 unpacked upload, archive and build products go); after 30 days the directory goes too, except a
 baseline job's manifest. Uploads no unfinished job needs go after 7 days without use (a client's
-"already uploaded?" check counts as use). `derived/` is one cache per app, verb and slot and is kept,
+"already uploaded?" check counts as use). `derived/` has up to `slots` caches per app and verb and is kept,
 except that a source tree beside it goes after 7 days without a job.
 Job rows stay in the database. Measured before retention existed: 5.3 GB after ~30 jobs.
 
@@ -313,9 +313,12 @@ lock, so a local run and the server never build at once.
 
 What jobs running at once must not share:
 
-- *Derived data.* Each slot has its own: `derived/<app>/<verb>` for the first,
-  `derived/<app>/<verb>-<n>` for the others. Keeping it is not enough for an incremental build:
-  see below.
+- *Derived data.* An app and verb have up to one directory per slot, `derived/<app>/<verb>` and
+  `<verb>-<n>`, but none belongs to a slot: a job takes, of those no running job has, the one whose
+  last build was from its own checkout; else the one built last; else an unused one. One that would
+  compile everything anyway (a build cut short, a restart, the daily clean) counts as unused. There
+  are as many as slots, so one is always free and the choice never keeps a job waiting. Keeping it
+  is not enough for an incremental build: see below.
 - *Simulators.* A check takes a warm device (§6.5) that no unfinished job has; if every warm
   device for its type and runtime is in use, it makes another, so the pool grows to as many
   checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.
@@ -1378,7 +1381,7 @@ largest single cut to both the queue and the run.
   lifecycle, results and failure classes are today's §6.5.
 - `jobs/<id>/src` is kept until the test phase ends, because `#filePath` fixtures, snapshot
   reference images and `$(SRCROOT)` in scheme environment variables point into it. Since step 6 a
-  check's source is `derived/<app>/check.work/src`, which the slot's next job replaces: a job parked
+  check's source is `derived/<app>/check.work/src`, which the next job there replaces: a job parked
   in `built` must either hold that directory (`incremental.Tree`, whose lock outlives the slot) or
   move its tree out, at the cost of a full rebuild for the next job. Products are
   deleted when the job ends, not after 24 h.

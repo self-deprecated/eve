@@ -59,7 +59,8 @@ type Queue struct {
 	mu       sync.Mutex
 	running  map[string]*running // job id → cancel
 	watching map[string]bool
-	slots    []string // job id in each slot, "" when free
+	slots    []string        // job id in each slot, "" when free
+	derived  map[string]bool // derived data directories running jobs have
 	phone    phoneUse
 	// lastPrune is when the worker last applied the retention rules (prune.go).
 	lastPrune time.Time
@@ -114,6 +115,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
 		OrphanGrace: 20 * time.Second, Slots: 1,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
+		derived: map[string]bool{},
 	}
 }
 
@@ -259,12 +261,13 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	if phone {
 		q.phone = phoneUse{busy: true}
 	}
+	derived := q.takeDerivedLocked(cur)
 	q.mu.Unlock()
 	j = cur
 	q.jobs.Add(1)
 	go func() {
 		defer q.jobs.Done()
-		q.exec(ctx, j, slot)
+		q.exec(ctx, j, derived)
 		q.mu.Lock()
 		q.slots[slot] = ""
 		if phone {
@@ -280,14 +283,19 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	return true
 }
 
-// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0.
-func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
+// Exec runs one job synchronously on the calling goroutine (`eve run`).
+func (q *Queue) Exec(ctx context.Context, j store.Job) {
+	q.mu.Lock()
+	derived := q.takeDerivedLocked(j)
+	q.mu.Unlock()
+	q.exec(ctx, j, derived)
+}
 
-func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
+func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
-	jc.Slot = slot
+	jc.derived = derived
 	q.mu.Lock()
 	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
 	q.mu.Unlock()
@@ -295,6 +303,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 		cancel()
 		q.mu.Lock()
 		delete(q.running, j.ID)
+		delete(q.derived, q.derivedData(j.App, j.Verb, derived))
 		q.mu.Unlock()
 	}()
 	if p == nil {

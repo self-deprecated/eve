@@ -3,8 +3,8 @@
 ## Unreleased
 
 ### Incremental check and device builds
-- `check` and `device` compile only what changed since the slot's last build of the app. They used
-  to compile everything, because each job's source had a new path and new file times. Each derived
+- `check` and `device` compile only what changed since the last build in the same derived data. They
+  used to compile everything, because each job's source had a new path and new file times. Each derived
   data directory now has one source directory beside it (`derived/<app>/<verb>.work/src`), and a file
   that is the same byte for byte keeps its time. TestFlight archives still compile everything.
 - Everything compiles again after a build that was cancelled or killed. The derived data is emptied
@@ -12,6 +12,8 @@
   failed incremental build is repeated without the last builds' output unless its errors are all in
   changed files. Events and an `incremental` note in the result say what happened.
 - `incremental: false` in server.yml, for all apps or for one, turns it off.
+- A job no longer builds in its slot's derived data, but in whichever of the app's free ones was last
+  built from the same checkout, or else last built. No job waits for it.
 - Script phases see `EVE_JOB`, the job's id.
 - `jobs/<id>/src` no longer exists for `check` and `device`.
 
