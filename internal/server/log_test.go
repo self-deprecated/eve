@@ -206,6 +206,8 @@ type firstWrite struct {
 	hook func()
 }
 
+func (w *firstWrite) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *firstWrite) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	if w.hook != nil {
@@ -228,7 +230,7 @@ func TestLogDeletedOrTruncatedWhileServed(t *testing.T) {
 		if name == "deleted" && runtime.GOOS == "windows" {
 			continue // an open file can't be deleted there; the server runs on macOS
 		}
-		for _, q := range []string{"", "?tail=100000"} {
+		for _, q := range []string{"", "?tail=100000", "?gzip", "?gzip&tail=100000"} {
 			if err := os.WriteFile(file, log, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -240,6 +242,10 @@ func TestLogDeletedOrTruncatedWhileServed(t *testing.T) {
 				}}, r)
 			}))
 			req, _ := http.NewRequest("GET", srv.URL+url+q, nil)
+			zipped := strings.Contains(q, "gzip")
+			if zipped {
+				req.Host = remoteHost
+			}
 			req.Header.Set("Authorization", "Bearer "+f.tok)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -249,10 +255,10 @@ func TestLogDeletedOrTruncatedWhileServed(t *testing.T) {
 			_ = resp.Body.Close()
 			srv.Close()
 			whole := len(log)
-			if q != "" {
+			if strings.Contains(q, "tail") {
 				whole = 100000 * 5
 			}
-			if tc.cut != (err != nil) || !tc.cut && len(b) != whole {
+			if tc.cut != (err != nil) || !tc.cut && len(b) != whole || len(b) == 0 || resp.Uncompressed != zipped {
 				t.Errorf("%s log%s: %d bytes of %d, err %v", name, q, len(b), whole, err)
 			}
 		}
