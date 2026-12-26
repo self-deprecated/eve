@@ -353,6 +353,13 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
   API level, because nothing depends on it), the delta is over half the archive's size, or the
   server refuses it for any reason (base pruned, digest differs, too busy). A delta whose
   connection breaks is retried once.
+- **An upload may be slow, but not stuck.** There is no limit on its total time. The client gives up
+  on a connection when the network takes no byte for 90 s, or when no answer comes for 3 minutes
+  after the last one: megabytes can still be in socket buffers then, and the server has to hash,
+  sync and perhaps rebuild. A whole upload that breaks off or stalls is retried up to three times,
+  after 1, 5 and 30 s (enough for a server restart), on a new connection and only if `HEAD` says the
+  server still lacks the archive. An answer from eve is final; a proxy's bare 502–504 counts as a
+  broken connection. A retry starts from the first byte: there is no resuming.
 - A delta and its base are hostile input like any upload: the merge applies extraction's path,
   type, symlink, secret and size rules, caps both decompressed streams, streams file content, and
   publishes nothing unless the digest matches. At most two rebuilds run at once.

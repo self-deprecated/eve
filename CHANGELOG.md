@@ -9,6 +9,12 @@
   whenever that isn't possible, the client sends everything, as before. Old clients and old
   servers keep working.
 
+### Uploads survive a bad link
+- `eve submit` no longer hangs when the link goes silent during an upload, and no longer fails when
+  the connection drops or the server restarts: it tries again up to three times, first asking
+  whether the server has the archive after all. It gives up on a connection only after 90 s without
+  progress (3 minutes for the server's answer), so slow links still have all the time they need.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

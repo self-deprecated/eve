@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/client"
@@ -273,13 +275,10 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 		return api.JobSource{}, err
 	}
 	if !have && !last.sendDelta(ctx, env, c, root, info) {
-		if _, err := tmp.Seek(0, 0); err != nil {
-			return api.JobSource{}, err
-		}
 		if !env.JSON {
 			_, _ = fmt.Fprintf(env.Err, "uploading %s (%d files)\n", sizeguard.FormatBytes(info.Bytes), info.Stats.Files)
 		}
-		if err := c.PutSource(ctx, info.SHA256, tmp, info.Bytes); err != nil {
+		if err := c.PutSource(ctx, info.SHA256, tmp, info.Bytes, env.uploadBroke); err != nil {
 			return api.JobSource{}, err
 		}
 	}
@@ -291,6 +290,24 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 		src.Commit, src.Branch, src.Dirty = commit, branch, dirty
 	}
 	return src, nil
+}
+
+// uploadBroke says why an upload is taking longer; also with --json, as it can be minutes.
+func (e *Env) uploadBroke(err error, wait time.Duration) {
+	_, _ = fmt.Fprintf(e.Err, "eve: the upload broke off (%v); trying again in %s\n", cause(err), wait)
+}
+
+// cause is what broke the connection, without the hint about the build Mac and the request's URL.
+func cause(err error) error {
+	var un *client.ErrUnreachable
+	if errors.As(err, &un) {
+		err = un.Err
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return err
 }
 
 func sourceFiles(fs []source.File) []sizeguard.SourceFile {

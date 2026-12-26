@@ -345,3 +345,20 @@ func TestSubmitRetriesADroppedDelta(t *testing.T) {
 	r.write("Sources/App.swift", "import SwiftUI // edited twice\n")
 	r.want(r.submit(), "")
 }
+
+func TestSubmitRetriesADroppedUpload(t *testing.T) {
+	r := newDeltaRig(t)
+	drops := 0
+	r.intercept = func(_ http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodPut && drops == 0 {
+			drops++
+			_, _ = io.CopyN(io.Discard, req.Body, 90_000)
+			panic(http.ErrAbortHandler)
+		}
+		return false
+	}
+	r.want(r.submit(), "PUT")
+	if drops != 1 {
+		t.Errorf("%d uploads were dropped, want 1", drops)
+	}
+}

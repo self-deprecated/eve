@@ -65,6 +65,9 @@ func (l lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, r
 		if errors.As(err, &refused) {
 			return false
 		}
+		if ctx.Err() == nil {
+			_, _ = fmt.Fprintf(env.Err, "eve: sending the changes broke off (%v)\n", cause(err))
+		}
 		// The connection broke, perhaps after the server had everything. On a link that drops, a
 		// second small upload is a better bet than the whole archive.
 		have, err := c.HasSource(ctx, info.SHA256)
