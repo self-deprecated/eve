@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/store"
 )
@@ -61,6 +63,7 @@ func (jc *JobCtx) EnterWith(s api.State, msg string, mutate func(*store.Job)) er
 
 // Note records an informational event.
 func (jc *JobCtx) Note(msg string) {
+	trace.Point("event", jc.Job.ID+" note: "+msg)
 	ctx, cancel := bg()
 	defer cancel()
 	if ev, err := jc.q.Store.Message(ctx, jc.Job.ID, msg); err == nil {

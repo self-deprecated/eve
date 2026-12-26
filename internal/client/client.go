@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 )
@@ -75,7 +77,7 @@ func FromConfig() (*Client, error) {
 
 // New returns a client for baseURL.
 func New(baseURL, token string) *Client {
-	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 0}}
+	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: tracedHTTP()}
 }
 
 func (c *Client) http() *http.Client {
@@ -621,4 +623,11 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 	// The server closes the stream after a terminal event; a clean close without one means the
 	// subscriber fell behind or the server restarted: reconnect.
 	return false, false, io.ErrUnexpectedEOF
+}
+
+func tracedHTTP() *http.Client {
+	if !trace.On() {
+		return &http.Client{Timeout: 0}
+	}
+	return &http.Client{Transport: trace.Transport{T: http.DefaultTransport}}
 }

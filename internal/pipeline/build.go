@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"slices"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/incremental"
@@ -32,7 +34,9 @@ func (d *Deps) prepareIncremental(jc *queue.JobCtx, verb api.Verb) (ws *workspac
 		ws, err = d.prepare(jc)
 		return ws, done, err
 	}
+	stepDone := trace.Span("step", "server: open tree")
 	tree, err := incremental.Open(jc.Ctx, derived)
+	stepDone()
 	if err != nil {
 		return nil, done, fmt.Errorf("opening the source directory of %s: %w", filepath.Base(derived), err)
 	}
@@ -48,7 +52,9 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 	if t == nil {
 		return 0, d.writeLog(ws, path, xcodebuild)
 	}
+	stepDone := trace.Span("step", "server: tree ready (times)")
 	plan, err := t.Ready(ws.inputs, d.Now())
+	stepDone()
 	if err != nil {
 		return 0, err
 	}

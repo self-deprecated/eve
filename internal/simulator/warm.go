@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/store"
 	"github.com/self-deprecated/eve/internal/xcode"
 )
@@ -25,7 +27,10 @@ const (
 // is registered before it boots.
 func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runtime, job string) (id, note string, err error) {
 	key := deviceType + " " + runtime
+	defer trace.Span("phase", "simulator.Warm")()
+	stepDone := trace.Span("step", "server: simulator lock")
 	unlock, err := m.lock(ctx, true)
+	stepDone()
 	if err != nil {
 		return "", "", err
 	}

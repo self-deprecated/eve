@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/asc"
 	"github.com/self-deprecated/eve/internal/config"
@@ -154,6 +156,7 @@ type workspace struct {
 func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) { return d.prepareAt(jc, nil) }
 
 func (d *Deps) prepareAt(jc *queue.JobCtx, tree *incremental.Tree) (*workspace, error) {
+	defer trace.Span("phase", "prepareAt")()
 	j := jc.Job
 	app, ok := d.Config.AppFor(j.App)
 	if !ok {
@@ -226,7 +229,9 @@ func (d *Deps) prepareAt(jc *queue.JobCtx, tree *incremental.Tree) (*workspace, 
 	}
 
 	if repo.Project.Xcodegen != "" {
+		stepDone := trace.Span("step", "server: ensure xcodegen")
 		bin, err := xcode.EnsureXcodegen(jc.Ctx, filepath.Join(d.Config.DataDir, "tools"), d.Config.Xcode.XcodegenVersion, d.Config.Xcode.XcodegenSHA256)
+		stepDone()
 		if err != nil {
 			return nil, d.configErr(jc, err.Error())
 		}
@@ -267,6 +272,7 @@ func (d *Deps) prepareAt(jc *queue.JobCtx, tree *incremental.Tree) (*workspace, 
 // materialize puts the job's source at dst unless a previous run already did. The tree is built
 // beside dst and renamed, so a crash part-way never leaves a partial dst.
 func (d *Deps) materialize(jc *queue.JobCtx, dst string) error {
+	defer trace.Span("step", "server: unpack source")()
 	// Older servers unpacked an upload into "unpacked", then copied it to dst in place: a job they
 	// left may have a partial dst, but unpacked was renamed into place, so it is whole.
 	if unpacked := filepath.Join(jc.Dir, "unpacked"); dirExists(unpacked) {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/self-deprecated/eve/internal/trace"
 )
 
 // Cmd describes one command.
@@ -71,6 +73,11 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
 		defer cancel()
 	}
+	var lines *trace.Lines
+	if trace.On() && c.Stdout != nil && c.Stdout == c.Stderr {
+		lines = trace.NewLines(c.Stdout, c.Name)
+		c.Stdout, c.Stderr = lines, lines
+	}
 	cmd := exec.Command(c.Name, c.Args...)
 	cmd.Dir = c.Dir
 	cmd.Env = c.Env
@@ -96,7 +103,26 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	}
 	done := make(chan error, 1)
 	go func() {
+		exited := start
+		if trace.On() {
+			exited = trace.Exited(pgid)
+		}
 		err := cmd.Wait()
+		if trace.On() {
+			x := map[string]any{"args": c.Args, "exited": float64(exited.UnixMicro()) / 1e6, "code": exitCode(err), "waitdelay": errors.Is(err, exec.ErrWaitDelay)}
+			for _, kv := range c.Env {
+				if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok {
+					x["tmpdir"] = v
+				}
+			}
+			if ps := cmd.ProcessState; ps != nil {
+				x["cpu"] = (ps.UserTime() + ps.SystemTime()).Seconds()
+			}
+			if lines != nil && !lines.First.IsZero() {
+				x["first"], x["last"], x["lines"] = float64(lines.First.UnixMicro())/1e6, float64(lines.Last.UnixMicro())/1e6, lines.N
+			}
+			trace.Emit("cmd", c.Name, start, time.Now(), x)
+		}
 		if errors.Is(err, exec.ErrWaitDelay) {
 			err = nil // the command succeeded; only an escaped grandchild's output was cut off
 		}

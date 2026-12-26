@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/asc"
 	"github.com/self-deprecated/eve/internal/config"
@@ -177,7 +179,10 @@ func (t *Testflight) measure(jc *queue.JobCtx, ws *workspace, archive string) (p
 		return false, err
 	}
 	manifest := t.manifestPath(jc)
-	if err := t.Size.Measure(app, manifest); err != nil {
+	stepDone := trace.Span("step", "server: measure bundle")
+	err = t.Size.Measure(app, manifest)
+	stepDone()
+	if err != nil {
 		_ = jc.Fail("size.measure", "measuring the bundle: "+err.Error(), "", nil)
 		return false, errHandled
 	}

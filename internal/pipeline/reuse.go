@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/run"
@@ -166,6 +168,7 @@ type checkRun struct {
 
 // begin notes what j starts with. The caller runs the check, fills in sim and whole, and calls end.
 func (u *Reuse) begin(ctx context.Context, j store.Job) *checkRun {
+	defer trace.Span("phase", "reuse.begin")()
 	r := &checkRun{job: j}
 	if u == nil {
 		return r
@@ -194,6 +197,7 @@ func (r *checkRun) onSimulator(runtimes []xcode.SimRuntime, want string) {
 // end remembers the check if it passed whole on inputs that are still the same, so that none
 // changed under it. A check that did not pass forgets an earlier identical pass.
 func (r *checkRun) end(ctx context.Context, j store.Job) {
+	defer trace.Span("phase", "reuse.end")()
 	u := r.u
 	if u == nil {
 		return

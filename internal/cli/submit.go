@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/client"
 	"github.com/self-deprecated/eve/internal/config"
@@ -244,7 +246,9 @@ func checkVerb(ctx context.Context, c *client.Client, app string, verb api.Verb)
 
 // upload lists, size-checks, packs and uploads the tree; it returns the job's source.
 func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string, last *lastUpload) (api.JobSource, error) {
+	stepDone := trace.Span("step", "client: list files")
 	list, err := source.List(root, repo.Ignore)
+	stepDone()
 	if err != nil {
 		return api.JobSource{}, err
 	}
@@ -273,7 +277,9 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	defer func() { _ = tmp.Close() }()
+	stepDone = trace.Span("step", "client: pack")
 	info, err := source.Pack(root, list.Files, tmp)
+	stepDone()
 	if err != nil {
 		return api.JobSource{}, err
 	}
@@ -298,6 +304,7 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 		_, _ = fmt.Fprintln(env.Err, "eve: could not record this upload, so the next one will be a full one:", err)
 	}
 	src := api.JobSource{SHA256: info.SHA256, Stats: info.Stats, AcceptedSize: accept}
+	defer trace.Span("step", "client: git info")()
 	if commit, branch, dirty, ok := source.GitInfo(root); ok {
 		src.Commit, src.Branch, src.Dirty = commit, branch, dirty
 	}

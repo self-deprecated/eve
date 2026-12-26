@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/flock"
 	"github.com/self-deprecated/eve/internal/run"
@@ -239,7 +241,7 @@ func (q *Queue) fill(ctx context.Context) error {
 		q.hostUnlock, q.hostWaiting = unlock, false
 	}
 	if q.Maintain != nil {
-		q.background(&q.sweeping, q.maintainEvery, func() { q.Maintain(ctx) })
+		q.background(&q.sweeping, q.maintainEvery, func() { defer trace.Span("phase", "maintain")(); q.Maintain(ctx) })
 	}
 	queued, err := q.Store.Queued(ctx)
 	if err != nil {
@@ -360,6 +362,7 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
 
 func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
+	defer trace.Span("slot", fmt.Sprintf("%s slot %d", j.ID, slot))()
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
@@ -651,7 +654,9 @@ func (q *Queue) transition(ctx context.Context, id string, t store.Transition) (
 		to := t.To
 		t.Deliveries = func(j store.Job) []store.NewDelivery { return q.Route(j, to) }
 	}
+	stepDone := trace.Span("event", id+" "+string(t.To)+": "+t.Message)
 	j, ev, err := q.Store.Transition(ctx, id, t)
+	stepDone()
 	if err != nil {
 		return j, err
 	}
