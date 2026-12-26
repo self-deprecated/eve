@@ -3,7 +3,8 @@
 // with `eve wait`, which streams events from the server.
 //
 // The store writes one outbox row per (event, target) in the same transaction as the job
-// transition, then calls Deliverer.Kick. The Deliverer sends due rows, records success, and
+// transition, then calls Deliverer.Kick. The Deliverer sends due rows (to different hosts side by
+// side, to one host one at a time and oldest first), records success, and
 // reschedules failures with backoff (Backoff) for MaxAge after the row was created; after that,
 // or at once for a permanent refusal, the row is exhausted and OnExhausted lets the server copy
 // a one-liner to the human hook (ExhaustedCopy).
@@ -83,11 +84,13 @@ type Delivery struct {
 	LastError string
 }
 
-// Outbox is the durable queue the store implements.
+// Outbox is the durable queue the store implements. Its methods are called concurrently.
 type Outbox interface {
-	// Due returns up to limit undelivered, unexhausted rows whose next attempt is at or before
-	// now, oldest first.
-	Due(ctx context.Context, now time.Time, limit int) ([]Delivery, error)
+	// DueHosts returns the hosts (scheme, name and port of the target address) that have due rows:
+	// undelivered, unexhausted, and with the next attempt at or before now.
+	DueHosts(ctx context.Context, now time.Time) ([]string, error)
+	// Due returns up to limit due rows of host, oldest first.
+	Due(ctx context.Context, host string, now time.Time, limit int) ([]Delivery, error)
 	// Delivered marks a row sent.
 	Delivered(ctx context.Context, id int64) error
 	// Retry records a failed attempt (attempt counts it) and when to try again.
@@ -130,7 +133,7 @@ type Deliverer struct {
 	AllowHosts []string
 	Now        func() time.Time // nil: time.Now
 	// OnExhausted is called after a delivery is given up; the server uses it to copy a
-	// one-liner to the human hook (ExhaustedCopy).
+	// one-liner to the human hook (ExhaustedCopy). Calls to it and OnError never overlap.
 	OnExhausted func(Delivery)
 	// OnError is called after every failed attempt (logging).
 	OnError   func(Delivery, error)
@@ -141,7 +144,11 @@ type Deliverer struct {
 
 	once sync.Once
 	kick chan struct{}
-	mu   sync.Mutex // one DeliverOnce at a time
+	cb   sync.Mutex // held while calling OnExhausted or OnError
+
+	mu    sync.Mutex
+	busy  map[string]bool // hosts that have a sender
+	slots chan struct{}   // one entry per attempt under way
 }
 
 // WebhookTimeout bounds each webhook attempt.
@@ -175,7 +182,8 @@ func (d *Deliverer) Kick() {
 	}
 }
 
-// Run delivers due rows every Interval and on Kick until ctx is done.
+// Run delivers due rows every Interval and on Kick until ctx is done. A slow host holds up neither
+// the others nor new rows for them.
 func (d *Deliverer) Run(ctx context.Context) error {
 	interval := d.Interval
 	if interval <= 0 {
@@ -184,10 +192,14 @@ func (d *Deliverer) Run(ctx context.Context) error {
 	kick := d.kickChan()
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var senders sync.WaitGroup
+	defer senders.Wait()
 	for {
-		if err := d.DeliverOnce(ctx); err != nil && ctx.Err() == nil {
-			d.logger().Error("notify: outbox", "err", err)
-		}
+		d.start(ctx, &senders, func(err error) {
+			if ctx.Err() == nil {
+				d.logger().Error("notify: outbox", "err", err)
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -197,37 +209,86 @@ func (d *Deliverer) Run(ctx context.Context) error {
 	}
 }
 
-// maxBatches bounds one DeliverOnce, so an outbox that fails to record progress cannot spin.
-const maxBatches = 10
-
-// DeliverOnce sends every due row once. Delivery failures are recorded in the outbox, not
-// returned; the error reports outbox failures only.
+// DeliverOnce sends every due row once, except to hosts a concurrent Run is sending to. Delivery
+// failures are recorded in the outbox, not returned; the error reports outbox failures only.
 func (d *Deliverer) DeliverOnce(ctx context.Context) error {
+	var senders sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	d.start(ctx, &senders, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		errs = append(errs, err)
+	})
+	senders.Wait()
+	return errors.Join(errs...)
+}
+
+// maxAttempts bounds the attempts under way at once, over all hosts. Hosts wait for a slot in
+// turn, one attempt each, so dead ones cannot keep the rest out.
+const maxAttempts = 32
+
+// start gives every host with due rows a sender, unless it has one already. Senders pass outbox
+// failures to report.
+func (d *Deliverer) start(ctx context.Context, senders *sync.WaitGroup, report func(error)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.busy == nil {
+		d.busy, d.slots = map[string]bool{}, make(chan struct{}, maxAttempts)
+	}
+	now := d.now()
+	hosts, err := d.Outbox.DueHosts(ctx, now)
+	if err != nil {
+		report(err)
+		return
+	}
+	for _, host := range hosts {
+		if d.busy[host] {
+			continue
+		}
+		d.busy[host] = true
+		senders.Go(func() {
+			err := d.drain(ctx, host, now)
+			d.mu.Lock()
+			delete(d.busy, host)
+			d.mu.Unlock()
+			if err != nil {
+				report(err) // the rows are still due: wait for the next poll instead of spinning
+				return
+			}
+			d.Kick() // for rows added while the host was busy
+		})
+	}
+}
+
+// drain sends the host's rows due at now, one at a time. Rows that fail are due later than now, so
+// each is sent once.
+func (d *Deliverer) drain(ctx context.Context, host string, now time.Time) error {
 	limit := d.BatchSize
 	if limit <= 0 {
 		limit = 50
 	}
-	var errs []error
-	for range maxBatches {
-		due, err := d.Outbox.Due(ctx, d.now(), limit)
+	for {
+		due, err := d.Outbox.Due(ctx, host, now, limit)
 		if err != nil {
-			return errors.Join(append(errs, err)...)
+			return err
 		}
+		var errs []error
 		for _, row := range due {
+			d.slots <- struct{}{} // on shutdown the attempts under way end, so this does not block for long
 			if ctx.Err() != nil {
+				<-d.slots
 				return errors.Join(append(errs, ctx.Err())...)
 			}
 			if err := d.handle(ctx, row); err != nil {
 				errs = append(errs, err)
 			}
+			<-d.slots
 		}
-		if len(due) < limit {
-			break
+		if len(errs) > 0 || len(due) < limit {
+			return errors.Join(errs...)
 		}
 	}
-	return errors.Join(errs...)
 }
 
 // handle attempts one row and records the outcome.
@@ -244,7 +305,9 @@ func (d *Deliverer) handle(ctx context.Context, row Delivery) error {
 	d.logger().Warn("notify: delivery failed", "id", row.ID, "job", row.JobID, "event", row.Event,
 		"kind", row.Target.Kind, "attempt", attempt, "err", msg)
 	if d.OnError != nil {
+		d.cb.Lock()
 		d.OnError(row, err)
+		d.cb.Unlock()
 	}
 
 	now := d.now()
@@ -255,7 +318,9 @@ func (d *Deliverer) handle(ctx context.Context, row Delivery) error {
 		}
 		row.Attempts, row.LastError = attempt, msg
 		if d.OnExhausted != nil {
+			d.cb.Lock()
 			d.OnExhausted(row)
+			d.cb.Unlock()
 		}
 		return nil
 	}

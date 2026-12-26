@@ -553,9 +553,31 @@ type OutboxRow struct {
 	CreatedAt     time.Time
 }
 
-// OutboxDue returns pending deliveries whose next attempt is due.
-func (s *Store) OutboxDue(ctx context.Context, now time.Time, limit int) ([]OutboxRow, error) {
-	return s.outbox(ctx, `status = 'pending' AND next_at <= ? ORDER BY next_at LIMIT ?`, ms(now), limit)
+// outboxHost is the target address up to its path: https://host:port. Position 9 is past the "//"
+// of http and https alike.
+const outboxHost = `substr(target_address, 1, 7 + instr(substr(target_address, 9) || '/', '/'))`
+
+// OutboxDueHosts returns the hosts that have pending deliveries whose next attempt is due.
+func (s *Store) OutboxDueHosts(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+outboxHost+` FROM outbox WHERE status = 'pending' AND next_at <= ?`, ms(now))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// OutboxDue returns a host's pending deliveries whose next attempt is due, oldest first.
+func (s *Store) OutboxDue(ctx context.Context, host string, now time.Time, limit int) ([]OutboxRow, error) {
+	return s.outbox(ctx, `status = 'pending' AND next_at <= ? AND `+outboxHost+` = ? ORDER BY next_at, id LIMIT ?`, ms(now), host, limit)
 }
 
 // OutboxForJob returns all deliveries of a job.
