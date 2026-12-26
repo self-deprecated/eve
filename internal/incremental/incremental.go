@@ -226,7 +226,7 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 			return Plan{}, err
 		}
 	}
-	if !p.Incremental || !onlyCode(cur, prev, changed, time.Unix(stamp, 0)) {
+	if !p.Incremental || t.st.Temp == "" || !onlyCode(cur, prev, changed, time.Unix(stamp, 0)) {
 		t.st.Temp = newName()
 		if err := t.save(); err != nil {
 			return Plan{}, err

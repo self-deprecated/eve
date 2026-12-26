@@ -683,6 +683,25 @@ func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(last)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("left behind after the job: %v", err)
 	}
+	// The state an eve without temporary directories left has no name for one.
+	path := filepath.Join(derived+WorkExt, stateFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old map[string]any
+	if err := json.Unmarshal(b, &old); err != nil || old["temp"] == nil {
+		t.Fatalf("%s, %v", b, err)
+	}
+	delete(old, "temp")
+	if b, err = json.Marshal(old); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, path, string(b))
+	files["App/a.swift"] = "after the update"
+	if first := build(true); build(true) != first {
+		t.Error("the directory chosen after an update did not stay")
+	}
 	cut := build(false) // not known to have ended
 	if dir := build(true); dir == cut {
 		t.Error("relied on a build that did not end")
