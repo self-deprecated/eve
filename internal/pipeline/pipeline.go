@@ -73,6 +73,7 @@ type Deps struct {
 	Sources    Sources
 	Size       SizeGuard
 	Classifier Classifier
+	Reuse      *Reuse // nil: passed checks are not remembered
 	// RedactLog wraps a log file writer so secrets never reach disk (docs/design.md §6.2).
 	RedactLog func(w io.Writer, secrets []string) io.WriteCloser
 	Now       func() time.Time

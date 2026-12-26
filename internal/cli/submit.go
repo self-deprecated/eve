@@ -44,8 +44,11 @@ func submitCmd(env *Env) *cobra.Command {
 			"app (exec needs allowExec); submit refuses anything else with exit 64 before uploading.\n\n" +
 			"A check runs eve.yml's \"default\" test group, plus any named with --tests. A new check cancels\n" +
 			"this checkout's older checks that are still queued (--no-supersede keeps them), and joins a\n" +
-			"queued or running check of the same tree from another checkout instead of running it twice\n" +
-			"(check.reuse in eve.yml, --reuse and --no-reuse decide).\n\n" +
+			"queued or running check of the same tree from another checkout instead of running it twice.\n" +
+			"If another checkout's check of the same tree passed its tests in the last 24 hours, with the\n" +
+			"same Xcode, Simulator and server settings, the new one succeeds at once and its result names\n" +
+			"that job in \"reused\". Submitting again from the same checkout always runs. check.reuse in\n" +
+			"eve.yml, --reuse and --no-reuse decide.\n\n" +
 			"Jobs run side by side, a few at a time. Only one job at a time uses the paired iPhone: device,\n" +
 			"and exec with --phone or a script eve.yml's exec.phone names. After one ends, the same checkout\n" +
 			"keeps the phone for a few minutes, so its next phone job goes before other checkouts'.",
@@ -65,8 +68,8 @@ func submitCmd(env *Env) *cobra.Command {
 	fl.StringVar(&f.path, "path", "", "build this checkout in place on the build Mac instead of uploading (owner token only)")
 	fl.BoolVar(&f.wait, "wait", false, "then follow the job like `eve wait`; the exit code is the outcome")
 	fl.StringSliceVar(&f.tests, "tests", nil, "check: eve.yml test groups to run besides \"default\" (comma-separated or repeated; all = every group)")
-	fl.BoolVar(&f.reuse, "reuse", false, "check: join another checkout's queued or running check of the same tree (overrides check.reuse)")
-	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued or running")
+	fl.BoolVar(&f.reuse, "reuse", false, "check: join or reuse another checkout's check of the same tree (overrides check.reuse)")
+	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued, running or passed")
 	fl.BoolVar(&f.noSupersede, "no-supersede", false, "check: keep this checkout's older queued checks instead of cancelling them")
 	fl.BoolVar(&f.phone, "phone", false, "exec: the command uses the paired iPhone, so it waits for the phone and runs alone on it (eve.yml exec.phone does this for named scripts)")
 	f.follow.register(cmd)
@@ -154,6 +157,8 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 		switch {
 		case created.Joined:
 			state = "joined another checkout's " + string(created.State) + " check of the same tree:"
+		case created.Reused != "":
+			state = "succeeded without rerunning tests (reused " + created.Reused + "):"
 		case created.Existing:
 			state = "already submitted (" + string(created.State) + ")"
 		}
@@ -165,6 +170,8 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 	switch {
 	case created.Joined:
 		_, _ = fmt.Fprintf(env.Err, "eve: joined %s, another checkout's %s check of the same tree; following it\n", created.ID, created.State)
+	case created.Reused != "":
+		_, _ = fmt.Fprintf(env.Err, "eve: job %s succeeded without rerunning tests: %s already passed on the same tree\n", created.ID, created.Reused)
 	default:
 		_, _ = fmt.Fprintf(env.Err, "eve: job %s accepted; following it\n", created.ID)
 	}

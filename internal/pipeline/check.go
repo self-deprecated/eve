@@ -32,6 +32,13 @@ const maxFailures = 5
 
 // Run builds, and tests if configured. A restart repeats the whole check.
 func (c *Check) Run(jc *queue.JobCtx) error {
+	r := c.Reuse.begin(jc.Ctx, jc.Job)
+	err := c.run(jc, r)
+	r.end(jc.Ctx, jc.Job)
+	return err
+}
+
+func (c *Check) run(jc *queue.JobCtx, r *checkRun) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
@@ -49,7 +56,7 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 		return errHandled
 	}
 	if ws.repo.Check.Test {
-		return swallow(c.test(jc, ws, spec, groups))
+		return swallow(c.test(jc, ws, spec, groups, r))
 	}
 	if err := jc.Enter(api.StateBuilding, "building for the Simulator"); err != nil {
 		return err
@@ -68,7 +75,7 @@ func (c *Check) Watch(*queue.JobCtx) error { return nil }
 // test runs the scheme's tests on the warm Simulator for the device type and runtime: all of
 // them, or each named group in order ("default" first), stopping after the first group that
 // fails.
-func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups []string) error {
+func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups []string, r *checkRun) error {
 	if err := jc.Enter(api.StateTesting, "getting a Simulator"); err != nil {
 		return err
 	}
@@ -80,6 +87,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	if err != nil {
 		return c.simErr(jc, err)
 	}
+	r.onSimulator(runtimes, ws.repo.Check.Simulator)
 	lifecycle := simulator.Manager{Store: c.Store, DataDir: c.Config.DataDir, Settings: c.Config.Simulators, Now: c.Now}
 	id, got, err := lifecycle.Warm(jc.Ctx, ws.tools, deviceType, runtime, jc.Job.ID)
 	if err != nil {
@@ -104,6 +112,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	var tests *api.Tests
 	var testErr, sumErr error
 	var notRun []string
+	r.whole = true
 	for i, group := range runs {
 		gspec := spec
 		gspec.ResultBundle = filepath.Join(jc.Dir, "Tests.xcresult")
@@ -132,6 +141,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 		}
 		if sumErr == nil {
 			tests = addTests(tests, testsFrom(sum, sim))
+			r.whole = r.whole && sum.TotalTestCount > sum.SkippedTests
 			if group != "" {
 				tests.Groups = append(tests.Groups, group)
 			}
@@ -279,9 +289,5 @@ func oneLine(s string, max int) string {
 
 // recordSource copies the request's source description into the result.
 func recordSource(j *store.Job) {
-	s := j.Request.Source
-	j.Result.Source = api.SourceInfo{
-		SHA256: s.SHA256, Path: s.Path, Commit: s.Commit, Branch: s.Branch, Dirty: s.Dirty,
-		Workspace: s.WorkspaceLabel, Files: s.Stats.Files, Bytes: s.Stats.Bytes,
-	}
+	j.RecordSource()
 }

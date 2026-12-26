@@ -55,13 +55,17 @@ tests before you ship. `tests.groups` says which ran, and `tests.notRun` lists t
 because an earlier one failed.
 
 Several agents share one build Mac. It runs a few jobs at once (server `slots`, default 2), and
-the rest queue. Two things keep the queue short:
+the rest queue. Three things keep the queue short:
 - A new check **supersedes** this checkout's older checks that are still queued: they end
   cancelled (exit 130) with `supersededBy: <newer job>`. If you were waiting on one, follow the
   newer job with `eve wait <newer job>` instead of resubmitting. `--no-supersede` keeps them.
 - A check of the same tree and test groups that another checkout already has queued or running is
   **joined** instead of run twice: submit prints "joined …" and you wait on that job. Its result
   is a real run of your exact tree. `--no-reuse` (or eve.yml `check.reuse: false`) always runs.
+- A check of a tree whose tests already passed for another checkout in the last 24 h, with the
+  same test groups, Xcode, Simulator and server settings, **succeeds at once** with
+  `reused: <job>` and no `tests`: your tests were not rerun, so say "already passed in <job>",
+  not "I ran the tests". Submit again from the same checkout, or pass `--no-reuse`, to run them.
 
 The shared device stays booted between checks (`eve simulator list` shows it as `warm`). Eve
 replaces it when it cannot be reset or a check fails for a reason other than its code, then
@@ -181,7 +185,7 @@ check:                            # for `eve submit check`
     default: {only: [DriverTests]}    # required; runs on every check
     ui: {only: [DriverUITests]}       # runs only with --tests ui (or --tests all)
     # nightly: {plan: Nightly, skip: [DriverUITests/SlowTests]}
-  reuse: true                     # join another checkout's running check of the same tree (default true)
+  reuse: true                     # join or reuse another checkout's check of the same tree (default true)
 xcode: "26"                       # fail unless the build Mac's selected Xcode is this version (26 matches 26.x)
 ```
 

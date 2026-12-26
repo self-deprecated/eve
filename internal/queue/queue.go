@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -500,6 +501,29 @@ func (q *Queue) Supersede(ctx context.Context, id, newer string) error {
 		Mutate:  func(j *store.Job) { j.Result.SupersededBy = newer },
 	})
 	return err
+}
+
+// Reuse ends job id, which must still be queued, on the strength of passed: a finished check of
+// the same tree with the same inputs. The result says that its own tests did not run. It returns
+// store.ErrStateChanged if the job has started or ended.
+func (q *Queue) Reuse(ctx context.Context, id string, passed store.Job) (store.Job, error) {
+	t := passed.Result.Tests
+	what := fmt.Sprintf("%d tests", t.Passed)
+	if len(t.Groups) > 0 {
+		what += " (" + strings.Join(t.Groups, ", ") + ")"
+	}
+	return q.transition(ctx, id, store.Transition{
+		From: api.StateQueued, To: api.StateSucceeded,
+		Message: "tests not rerun: reused " + passed.ID + ", which passed on the same tree",
+		Mutate: func(j *store.Job) {
+			j.RecordSource()
+			j.Result.Reused = passed.ID
+			// No test counts of its own: older clients would show them as this job's.
+			j.Result.Notes = append(j.Result.Notes, api.Note{Kind: "reused", Detail: fmt.Sprintf(
+				"Tests were not rerun. %s passed %s on %s at %s, on this exact tree with the same Xcode, Simulator and server settings. --no-reuse runs them.",
+				passed.ID, what, t.Simulator, passed.FinishedAt.UTC().Format("2006-01-02 15:04 UTC"))})
+		},
+	})
 }
 
 // Recover resolves jobs left unfinished by a previous run: kill orphaned process groups first,
