@@ -1,10 +1,10 @@
 package server
 
 import (
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/klauspost/compress/gzip"
@@ -16,12 +16,19 @@ const (
 	// gzipHold is how long the encoder may keep a slow body's bytes to itself, well under the
 	// client's idle timeout.
 	gzipHold = 5 * time.Second
+	// gzipMax caps the bodies compressed at once, and so the CPU and memory taken from builds.
+	gzipMax = 4
 )
 
-var gzipWriters = sync.Pool{New: func() any {
-	z, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
-	return z
-}}
+// gzipWriters holds the idle encoders; when none is left, a body goes out as it is.
+var gzipWriters = func() chan *gzip.Writer {
+	c := make(chan *gzip.Writer, gzipMax)
+	for range gzipMax {
+		z, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
+		c <- z
+	}
+	return c
+}()
 
 // gzipped compresses h's JSON or plain text for clients that accept gzip. It wraps single routes,
 // not the whole mux: event streams must not be buffered, artifacts need Range and are mostly
@@ -29,15 +36,26 @@ var gzipWriters = sync.Pool{New: func() any {
 func gzipped(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Accept-Encoding")
-		if r.Method != http.MethodGet || !acceptsGzip(r) {
+		if r.Method != http.MethodGet || !acceptsGzip(r) || toLoopback(r) {
 			h(w, r)
 			return
 		}
 		g := &gzipWriter{ResponseWriter: w}
+		defer g.cut()
 		h(g, r)
 		// Not deferred: after a panic the gzip trailer would make a cut body look whole.
 		g.finish()
 	}
+}
+
+// toLoopback reports whether r was addressed to this machine, where compressing only costs time.
+// Tailscale Serve keeps the Host the client used; a proxy that does not gets a plain body.
+func toLoopback(r *http.Request) bool {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
 }
 
 func acceptsGzip(r *http.Request) bool {
@@ -112,12 +130,15 @@ func (g *gzipWriter) start(big bool) error {
 	h := g.Header()
 	ct := h.Get("Content-Type")
 	if big && h.Get("Content-Encoding") == "" && (strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "text/plain")) {
-		g.declared = h.Get("Content-Length")
-		h.Del("Content-Length")
-		h.Set("Content-Encoding", "gzip")
-		g.z = gzipWriters.Get().(*gzip.Writer)
-		g.z.Reset(g.ResponseWriter)
-		g.flushed = time.Now()
+		select {
+		case g.z = <-gzipWriters:
+			g.z.Reset(g.ResponseWriter)
+			g.flushed = time.Now()
+			g.declared = h.Get("Content-Length")
+			h.Del("Content-Length")
+			h.Set("Content-Encoding", "gzip")
+		default:
+		}
 	}
 	if g.status != 0 {
 		g.ResponseWriter.WriteHeader(g.status)
@@ -138,10 +159,25 @@ func (g *gzipWriter) finish() {
 	if g.z == nil {
 		return
 	}
-	if g.declared != "" && g.declared != strconv.FormatInt(g.n, 10) {
+	if g.declared != "" && g.declared != strconv.FormatInt(g.n, 10) || g.z.Close() != nil {
 		panic(http.ErrAbortHandler)
 	}
-	_ = g.z.Close()
-	g.z.Reset(nil) // let go of the connection
-	gzipWriters.Put(g.z)
+	g.release()
+}
+
+// cut runs when finish did not end the body: it sends what the encoder still holds, so the client
+// gets the part that was read, but no trailer.
+func (g *gzipWriter) cut() {
+	if g.z != nil {
+		_ = g.z.Flush()
+		_ = http.NewResponseController(g.ResponseWriter).Flush()
+		g.release()
+	}
+}
+
+// release puts the encoder back, letting go of the connection.
+func (g *gzipWriter) release() {
+	g.z.Reset(nil)
+	gzipWriters <- g.z
+	g.z = nil
 }

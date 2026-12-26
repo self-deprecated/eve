@@ -12,8 +12,8 @@
 
 ### Compressed responses
 - The server gzips job lists, results, logs, size reports and build lists of 1 KB or more: 4 to 8
-  times fewer bytes. Existing clients already accept it. Events, artifacts and source uploads are
-  unchanged.
+  times fewer bytes. Existing clients already accept it. Requests to a loopback address, events,
+  artifacts and source uploads are answered as before.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

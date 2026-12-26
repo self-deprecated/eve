@@ -818,9 +818,11 @@ eve version
 | `GET` / `POST` / `DELETE` | `/v1/bridge` | status; `POST {for, phone?}` starts or extends the lease and checks the phone answers; `DELETE` stops it |
 
 Job lists, results, logs, size reports and build lists go out gzipped (level 1) to clients that accept
-it, from 1 KB up. Events are never compressed, so each arrives at once; nor are artifacts, which are
-mostly images and keep `Range`; nor deliveries, which can show webhook URLs. A log cut short gets no
-gzip trailer: its connection is dropped, so the client sees an error.
+it, from 1 KB up, at most four at once (the rest go out as they are). A request to a loopback address
+is answered uncompressed: there it would only cost CPU. Events are never compressed, so each arrives
+at once; nor are artifacts, which are mostly images and keep `Range`; nor deliveries, which can show
+webhook URLs. A log cut short gets no gzip trailer: its connection is dropped, so the client sees an
+error.
 
 ## 12. Code layout
 

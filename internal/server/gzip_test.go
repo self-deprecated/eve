@@ -5,7 +5,11 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"flag"
 	"io"
+	"log"
+	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -21,10 +25,23 @@ import (
 	"github.com/self-deprecated/eve/internal/client"
 )
 
+// remoteHost is what a client on another machine asks for; responses to loopback are not compressed.
+const remoteHost = "eve.example.ts.net"
+
+// remote is a client that reaches the test server at base by that name.
+func remote(base string) *client.Client {
+	c := client.New("http://"+remoteHost, "tok")
+	c.HTTP.Transport = &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(base, "http://"))
+	}}
+	return c
+}
+
 // raw makes a request whose response is not decompressed.
 func (f *fixture) raw(t *testing.T, method, path string, h http.Header) (*http.Response, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(method, f.srv.URL+path, nil)
+	req.Host = remoteHost
 	for k, v := range h {
 		req.Header[k] = v
 	}
@@ -155,6 +172,7 @@ func TestGzippedKeepsBodilessAndEncodedResponses(t *testing.T) {
 func TestEventsAreNotCompressedOrHeld(t *testing.T) {
 	f, _, path := logFixture(t, nil)
 	req, _ := http.NewRequest("GET", f.srv.URL+strings.Replace(path, "logs/archiving", "events", 1), nil)
+	req.Host = remoteHost
 	req.Header.Set("Authorization", "Bearer "+f.tok)
 	req.Header.Set("Accept-Encoding", "gzip")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -200,7 +218,7 @@ func TestCompressedLogCutShortIsAnError(t *testing.T) {
 			defer proxy.Close()
 			for _, base := range []string{srv.URL, proxy.URL} {
 				var out bytes.Buffer
-				err := client.New(base, "tok").Log(context.Background(), &out, "j", "p", false, 0)
+				err := remote(base).Log(context.Background(), &out, "j", "p", false, 0)
 				var un *client.ErrUnreachable
 				if !errors.As(err, &un) || !strings.Contains(err.Error(), "cut short") || out.Len() == 0 {
 					t.Errorf("wrote %d bytes, err %v", out.Len(), err)
@@ -213,26 +231,12 @@ func TestCompressedLogCutShortIsAnError(t *testing.T) {
 	}
 }
 
-// The real route: the log shrinks between being measured and being read.
-func TestCompressedLogThatShrinksIsCut(t *testing.T) {
-	f, file, path := logFixture(t, bytes.Repeat([]byte("line\n"), 100<<10))
-	req := httptest.NewRequest("GET", path, nil)
-	req.Header.Set("Authorization", "Bearer "+f.tok)
-	req.Header.Set("Accept-Encoding", "gzip")
-	w := &hookWriter{ResponseWriter: httptest.NewRecorder(), hook: func() { _ = os.Truncate(file, 200<<10) }}
-	defer func() {
-		if p := recover(); p != http.ErrAbortHandler {
-			t.Errorf("recovered %v, want http.ErrAbortHandler", p)
-		}
-	}()
-	f.s.Handler().ServeHTTP(w, req)
-}
-
 // A body that trickles in still reaches the client now and then, or its idle timeout would fire.
 func TestGzipDoesNotHoldASlowBody(t *testing.T) {
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Type", "text/plain")
 	g := &gzipWriter{ResponseWriter: w}
+	defer g.cut()
 	line := []byte(strings.Repeat("x", 2<<10) + "\n")
 	_, _ = g.Write(line)
 	sent := w.Body.Len()
@@ -270,8 +274,203 @@ func TestCutBodyHasNoGzipTrailer(t *testing.T) {
 		if err != nil {
 			t.Fatal(name, err)
 		}
-		if n, err := io.Copy(io.Discard, z); !errors.Is(err, io.ErrUnexpectedEOF) {
+		if n, err := io.Copy(io.Discard, z); !errors.Is(err, io.ErrUnexpectedEOF) || n != 1600<<10 {
 			t.Errorf("%s: %d bytes decoded, err %v", name, n, err)
 		}
+	}
+}
+
+// dropConn closes itself after left more bytes were written.
+type dropConn struct {
+	net.Conn
+	left int
+}
+
+func (c *dropConn) Write(p []byte) (int, error) {
+	if len(p) <= c.left {
+		c.left -= len(p)
+		return c.Conn.Write(p)
+	}
+	n, _ := c.Conn.Write(p[:c.left])
+	c.left = 0
+	_ = c.Close()
+	return n, net.ErrClosed
+}
+
+type dropListener struct {
+	net.Listener
+	after atomic.Int64
+}
+
+func (l *dropListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &dropConn{Conn: c, left: int(l.after.Load())}, nil
+}
+
+var cuts = flag.Int("cuts", 500, "random cuts to test")
+
+// Whatever cuts a log, wherever: eve logs gets every byte, or an error after a true beginning.
+func TestAnyCutOfACompressedLogIsAnError(t *testing.T) {
+	const never = 1 << 40
+	seed := time.Now().UnixNano()
+	rng := rand.New(rand.NewSource(seed))
+	var h atomic.Pointer[http.HandlerFunc] // one request at a time
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop := &dropListener{Listener: ln}
+	var zipped atomic.Int64
+	srv := &httptest.Server{Listener: drop, Config: &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if w.Header().Get("Content-Encoding") == "gzip" {
+				zipped.Add(1)
+			}
+		}()
+		gzipped(*h.Load())(w, r)
+	})}}
+	srv.Start()
+	defer srv.Close()
+	c := remote(srv.URL)
+
+	outcomes := map[string]int{}
+	for i := range *cuts {
+		body := make([]byte, rng.Intn(200<<rng.Intn(11)))
+		_, _ = rng.Read(body)
+		for at := 0; at < len(body); at += 1 + rng.Intn(4<<10) { // stretches of text between the noise
+			copy(body[at:], strings.Repeat("a line of a log\n", rng.Intn(300)))
+		}
+		how := []string{"whole", "short copy", "abort", "panic", "connection drop"}[rng.Intn(5)]
+		declare := how == "short copy" || how != "abort" && rng.Intn(2) == 0
+		end, most := len(body), 1+rng.Intn(100<<10)
+		sizes := rand.New(rand.NewSource(rng.Int63()))
+		drop.after.Store(never)
+		switch how {
+		case "whole":
+		case "connection drop":
+			drop.after.Store(rng.Int63n(int64(len(body)/(1+rng.Intn(12)) + 400)))
+		case "short copy":
+			if end == 0 {
+				continue
+			}
+			end = rng.Intn(end)
+		default:
+			end = rng.Intn(end + 1) // also after the last byte
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if declare {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			}
+			for b := body[:end]; len(b) > 0; {
+				n := min(len(b), 1+sizes.Intn(most))
+				if _, err := w.Write(b[:n]); err != nil {
+					return // a handler that ignores what went wrong
+				}
+				b = b[n:]
+			}
+			switch how {
+			case "abort":
+				panic(http.ErrAbortHandler)
+			case "panic":
+				panic("handler failed")
+			}
+		})
+		h.Store(&handler)
+		var out bytes.Buffer
+		err := c.Log(context.Background(), &out, "j", "p", false, 0)
+		switch whole := bytes.Equal(out.Bytes(), body); {
+		case err == nil && !whole:
+			t.Fatalf("seed %d, %d, %s: %d bytes of %d and no error", seed, i, how, out.Len(), len(body))
+		case err != nil && !bytes.HasPrefix(body, out.Bytes()):
+			t.Fatalf("seed %d, %d, %s: wrong bytes before %v", seed, i, how, err)
+		case how == "whole" && err != nil:
+			t.Fatalf("seed %d, %d: %v", seed, i, err)
+		case how != "whole" && how != "connection drop" && err == nil:
+			t.Fatalf("seed %d, %d, %s: no error", seed, i, how)
+		}
+		outcomes[how+map[bool]string{true: ": error", false: ": whole"}[err != nil]]++
+	}
+	srv.Close() // waits for the handlers
+	t.Logf("%d compressed; %v", zipped.Load(), outcomes)
+	if zipped.Load() < int64(*cuts/3) || len(gzipWriters) != gzipMax {
+		t.Errorf("%d compressed, %d of %d encoders left", zipped.Load(), len(gzipWriters), gzipMax)
+	}
+}
+
+func TestResponsesToLoopbackAreNotCompressed(t *testing.T) {
+	for host, want := range map[string]bool{
+		"127.0.0.1:4790": true, "localhost:4790": true, "LOCALHOST": true, "[::1]:4790": true, "[::1]": true, "127.0.0.1": true,
+		"eve.example.ts.net": false, "eve.example.ts.net:443": false, "100.64.0.1:4790": false, "localhost.example.com": false, "": false,
+	} {
+		if got := toLoopback(&http.Request{Host: host}); got != want {
+			t.Errorf("%q: %v", host, got)
+		}
+	}
+	f, _, path := logFixture(t, bytes.Repeat([]byte("line\n"), 1000))
+	if resp, b := f.do(t, "GET", path, f.tok, nil); resp.Uncompressed || resp.ContentLength != 5000 || len(b) != 5000 {
+		t.Errorf("%d bytes, %v", len(b), resp.Header)
+	}
+}
+
+// With every encoder taken by a slow reader, the next body goes out whole and plain.
+func TestOnlySoManyBodiesAreCompressedAtOnce(t *testing.T) {
+	line := strings.Repeat("a line of a log\n", 200)
+	started, finish := make(chan bool), make(chan bool)
+	h := gzipped(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", strconv.Itoa(len(line)))
+		_, _ = io.WriteString(w, line)
+		started <- true
+		<-finish
+	})
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Accept-Encoding", "gzip")
+	ws := make([]*httptest.ResponseRecorder, gzipMax+1)
+	done := make(chan bool)
+	for i := range ws {
+		ws[i] = httptest.NewRecorder()
+		go func() { h(ws[i], r); done <- true }()
+		<-started
+	}
+	close(finish)
+	for range ws {
+		<-done
+	}
+	for i, w := range ws {
+		if got := w.Header().Get("Content-Encoding") == "gzip"; got != (i < gzipMax) {
+			t.Errorf("body %d compressed: %v", i, got)
+		}
+	}
+	if last := ws[gzipMax]; last.Body.String() != line || last.Header().Get("Content-Length") != strconv.Itoa(len(line)) {
+		t.Errorf("plain body: %d bytes, %v", last.Body.Len(), last.Header())
+	}
+	if len(gzipWriters) != gzipMax {
+		t.Errorf("%d of %d encoders left", len(gzipWriters), gzipMax)
+	}
+}
+
+// What the encoder keeps back is bounded, so a reader on a slow link sees a log arrive steadily.
+func TestGzipHoldsLittleOfALogBack(t *testing.T) {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "text/plain")
+	g := &gzipWriter{ResponseWriter: w}
+	defer g.cut()
+	chunk := []byte(strings.Repeat("CompileSwift normal arm64 Sources/App.swift\n", 32<<10/44))
+	most := 0
+	for i := 1; i <= 40; i++ {
+		_, _ = g.Write(chunk)
+		n := int64(0)
+		if z, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes())); err == nil {
+			n, _ = io.Copy(io.Discard, z)
+		}
+		most = max(most, i*len(chunk)-int(n))
+	}
+	t.Logf("held back at most %d bytes", most)
+	if most > 192<<10 {
+		t.Errorf("held back %d bytes", most)
 	}
 }
