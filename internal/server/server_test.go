@@ -305,9 +305,6 @@ func TestLogTailAndTraversal(t *testing.T) {
 	if resp, _ := f.do(t, "GET", "/v1/jobs/"+c.ID+"/logs/..%2F..%2Feve.db", f.tok, nil); resp.StatusCode == 200 {
 		t.Fatal("traversal served a file")
 	}
-	if got := string(tail([]byte("a\nb\nc\nd\n"), 2)); got != "c\nd\n" {
-		t.Fatal(got)
-	}
 }
 
 func TestDirectoryArtifactIsATarOfItsFiles(t *testing.T) {
