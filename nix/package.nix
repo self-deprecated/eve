@@ -12,7 +12,7 @@ buildGoModule rec {
     fileset = lib.fileset.unions [../go.mod ../go.sum ../cmd ../internal ../skill];
   };
   # Update after changing go.mod: set to lib.fakeHash, build, copy the hash from the error.
-  vendorHash = "sha256-B5CfrhjjRvwJ+e231kijtIfrUbibZGrokUhC8as3XY0=";
+  vendorHash = "sha256-SXUV+VpCfHco2cnl3M1KuQjRYto5vXuJEFk3tc1U2KE=";
   subPackages = ["cmd/eve"];
   env.CGO_ENABLED = 0;
   ldflags = ["-s" "-w" "-X main.version=${version}+${rev}"];
