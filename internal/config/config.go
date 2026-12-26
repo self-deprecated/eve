@@ -526,8 +526,8 @@ type RepoCheck struct {
 	// Groups split the scheme's tests. "default" always runs; the others run when a submit asks
 	// for them (--tests ui). Without groups a check runs every test in the scheme.
 	Groups map[string]TestGroup `yaml:"groups"`
-	// Reuse lets a check join a running check of the same tree from another workspace
-	// (default true; --reuse and --no-reuse override it per submit).
+	// Reuse lets a check join another workspace's running check of the same tree, or reuse one
+	// that passed (default true; --reuse and --no-reuse override it per submit).
 	Reuse *bool `yaml:"reuse"`
 }
 
@@ -547,7 +547,8 @@ const AllTestGroups = "all"
 
 var groupName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// ReuseOrDefault reports whether checks may join a running check of the same tree.
+// ReuseOrDefault reports whether checks may join or reuse another workspace's check of the same tree.
+
 func (c RepoCheck) ReuseOrDefault() bool { return c.Reuse == nil || *c.Reuse }
 
 // TestGroupNames returns the groups a check runs, in order: "default" first, then the requested

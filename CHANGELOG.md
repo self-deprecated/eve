@@ -57,8 +57,18 @@
 - While App Store Connect reports at least half of the key's hourly allowance left, parked jobs
   are also checked between the regular polls (every 30 s, then 2 min), using at most a twentieth
   of the hourly limit. With one job parked, eve usually notices a ready build in 10 to 15 s.
+### A check that already passed is not run again
+- A `check` of the same tree and test groups as one that passed its tests for another checkout in
+  the last 24 h succeeds at once, with `reused: <job id>` and a note that its tests were not
+  rerun. Xcode, the Simulator runtime and device type, server.yml, the app's secret values and
+  eve's version must all be unchanged; if one can't be read, the check runs. Failed, build-only and
+  all-skipped checks are never reused, and an identical check that fails drops the earlier pass.
+- Submitting again from the same checkout still reruns, and so does `--no-reuse`
+  (`check.reuse: false` in eve.yml). A server restart forgets earlier passes. Older clients and
+  servers keep working.
 
 ### Jobs side by side; the phone one at a time
+
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
   warm Simulator no running check has, so the warm pool grows to as many as run at once. Exec

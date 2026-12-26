@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -91,6 +92,23 @@ func (t Tools) Version(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("xcodebuild -version exited %d: %s", res.ExitCode, strings.TrimSpace(out.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+// Selected is the selected Xcode: its developer directory and what its `xcodebuild -version` says.
+type Selected struct{ DeveloperDir, Version string }
+
+// Selected reads both of the same Xcode, even if another one is selected in between.
+func (t Tools) Selected(ctx context.Context) (Selected, error) {
+	dir, err := DeveloperDir(ctx, t.Runner)
+	if err != nil {
+		return Selected{}, err
+	}
+	t.Env = append(slices.Clone(t.Env), "DEVELOPER_DIR="+dir)
+	v, err := t.Version(ctx)
+	if err != nil {
+		return Selected{}, err
+	}
+	return Selected{DeveloperDir: dir, Version: v}, nil
 }
 
 // CheckVersion verifies the selected Xcode matches want ("27.0" matches "Xcode 27.0").

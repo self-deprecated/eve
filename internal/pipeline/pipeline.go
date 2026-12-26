@@ -74,6 +74,7 @@ type Deps struct {
 	Sources    Sources
 	Size       SizeGuard
 	Classifier Classifier
+	Reuse      *Reuse // nil: passed checks are not remembered
 	// RedactLog wraps a log file writer so secrets never reach disk (docs/design.md §6.2).
 	RedactLog func(w io.Writer, secrets []string) io.WriteCloser
 	Now       func() time.Time
@@ -147,6 +148,11 @@ type workspace struct {
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
 // generates the project and runs pre (docs/design.md §6.1–§6.2).
 func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
+	return d.prepareWith(jc, xcode.Selected{})
+}
+
+// prepareWith is prepare for a job that has already read the selected Xcode; it reads what sel lacks.
+func (d *Deps) prepareWith(jc *queue.JobCtx, sel xcode.Selected) (*workspace, error) {
 	j := jc.Job
 	app, ok := d.Config.AppFor(j.App)
 	if !ok {
@@ -173,9 +179,10 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 
 	u, _ := user.Current()
 	home, _ := os.UserHomeDir()
-	devDir, err := xcode.DeveloperDir(jc.Ctx, d.Runner)
-	if err != nil {
-		return nil, d.configErr(jc, "no Xcode selected: "+err.Error())
+	if sel.DeveloperDir == "" {
+		if sel.DeveloperDir, err = xcode.DeveloperDir(jc.Ctx, d.Runner); err != nil {
+			return nil, d.configErr(jc, "no Xcode selected: "+err.Error())
+		}
 	}
 	tmp := filepath.Join(jc.Dir, "tmp")
 	_ = os.MkdirAll(tmp, 0o700)
@@ -183,14 +190,15 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	if u != nil {
 		name = u.Username
 	}
-	ws.env = xcode.ChildEnv(xcode.EnvSpec{Home: home, User: name, TmpDir: tmp, DeveloperDir: devDir, ExtraPath: d.Config.Path})
+	ws.env = xcode.ChildEnv(xcode.EnvSpec{Home: home, User: name, TmpDir: tmp, DeveloperDir: sel.DeveloperDir, ExtraPath: d.Config.Path})
 	ws.tools = xcode.Tools{Runner: d.Runner, Env: ws.env, OnStart: jc.OnStart}
 	if repo.Xcode != "" {
-		v, err := ws.tools.Version(jc.Ctx)
-		if err != nil {
-			return nil, d.configErr(jc, err.Error())
+		if sel.Version == "" {
+			if sel.Version, err = ws.tools.Version(jc.Ctx); err != nil {
+				return nil, d.configErr(jc, err.Error())
+			}
 		}
-		if err := xcode.CheckVersion(v, repo.Xcode); err != nil {
+		if err := xcode.CheckVersion(sel.Version, repo.Xcode); err != nil {
 			return nil, d.configErr(jc, err.Error())
 		}
 	}

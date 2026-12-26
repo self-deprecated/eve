@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -229,6 +230,28 @@ type Job struct {
 	UpdatedAt  time.Time
 	StartedAt  time.Time
 	FinishedAt time.Time
+}
+
+// RecordSource copies the request's source description into the result.
+func (j *Job) RecordSource() {
+	s := j.Request.Source
+	j.Result.Source = api.SourceInfo{
+		SHA256: s.SHA256, Path: s.Path, Commit: s.Commit, Branch: s.Branch, Dirty: s.Dirty,
+		Workspace: s.WorkspaceLabel, Files: s.Stats.Files, Bytes: s.Stats.Bytes,
+	}
+}
+
+// CheckFingerprint identifies a check by its app, uploaded tree and test groups
+// (docs/design.md §21); empty for other verbs and in-place path builds.
+func CheckFingerprint(req api.JobRequest) string {
+	if req.Verb != api.VerbCheck || req.Source.SHA256 == "" {
+		return ""
+	}
+	groups := slices.Clone(req.Options.Tests)
+	slices.Sort(groups)
+	groups = slices.Compact(groups)
+	sum := sha256.Sum256([]byte(strings.Join([]string{req.App, string(req.Verb), req.Source.SHA256, strings.Join(groups, ",")}, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 // NewJobID returns a sortable, unique job id.
