@@ -10,6 +10,11 @@
   minute without data. It used to stop at 60 s in total with no output, and to cut logs at
   32 MiB without saying so. A log cut short is now an error (exit 69) after the part that came.
 
+### Compressed responses
+- The server gzips job lists, results, logs, size reports and build lists of 1 KB or more: 4 to 8
+  times fewer bytes. Existing clients already accept it. Events, artifacts and source uploads are
+  unchanged.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
