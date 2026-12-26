@@ -53,6 +53,10 @@
   read newest uploads first, usually one request. If Apple's total does not match the mark, or
   the mark is missing or damaged, eve reads every build again.
 - Jobs for apps with more than 10,000 builds no longer fail with `asc.error` at the page cap.
+### Ready TestFlight builds are noticed sooner
+- While App Store Connect reports at least half of the key's hourly allowance left, parked jobs
+  are also checked between the regular polls (every 30 s, then 2 min), using at most a twentieth
+  of the hourly limit. With one job parked, eve usually notices a ready build in 10 to 15 s.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
