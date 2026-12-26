@@ -113,6 +113,12 @@
   compile everything twice, the second time for Intel Simulators. An app with a target that
   excludes arm64 is built for every architecture, as before; `check.allArchs: true` in eve.yml asks
   for that directly (it needs a server that knows the key).
+### Failed exports reported at once
+- An export that fails with an error eve doesn't know ("No profiles for … were found") no longer
+  waits 10 minutes for App Store Connect, exports again and waits 10 more, holding a slot, when
+  Xcode's own distribution log proves it stopped before the upload step. eve asks Apple once and
+  reports the failure. Anything less certain (a dropped network, a killed tool, a restart, a log
+  that names no step) is reconciled as before.
 
 ### Jobs side by side; the phone one at a time
 
