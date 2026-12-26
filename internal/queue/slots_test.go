@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -174,6 +175,10 @@ func TestPhoneIsOneJobAtATimeWhileOthersPass(t *testing.T) {
 }
 
 func TestPhoneStaysWithTheSameCheckoutForTheHold(t *testing.T) {
+	synctest.Test(t, testPhoneHold) // on a virtual clock: a slow machine can't outlast the hold
+}
+
+func testPhoneHold(t *testing.T) {
 	q, st, g := runQueue(t, 3, 300*time.Millisecond)
 	first := submitAs(t, q, st, "ws/carplay", true)
 	eventually(t, "the CarPlay job runs", func() bool { return g.isRunning(first.ID) })
@@ -185,6 +190,71 @@ func TestPhoneStaysWithTheSameCheckoutForTheHold(t *testing.T) {
 	stays(t, "the other checkout ran while the phone was busy", func() bool { return !g.isRunning(other.ID) })
 	g.finish(again.ID)
 	eventually(t, "the other checkout gets the phone once the hold ends", func() bool { return g.isRunning(other.ID) })
+}
+
+// The hold after a job on the phone: device.hold after an exec, a minute after a plain install,
+// and an install never shortens the hold its checkout already had.
+func TestPhoneHoldAfterAnInstallIsShort(t *testing.T) {
+	const exec, install = true, false
+	for name, c := range map[string]struct {
+		hold time.Duration
+		jobs []bool        // one checkout's, 10 s each and 10 s apart
+		want time.Duration // from the last one's end until another checkout's gets the phone
+	}{
+		"install":             {5 * time.Minute, []bool{install}, time.Minute},
+		"exec":                {5 * time.Minute, []bool{exec}, 5 * time.Minute},
+		"install, then exec":  {5 * time.Minute, []bool{install, exec}, 5 * time.Minute},
+		"exec, then install":  {5 * time.Minute, []bool{exec, install}, 5*time.Minute - 20*time.Second},
+		"install, short hold": {30 * time.Second, []bool{install}, 30 * time.Second},
+		"install, no hold":    {0, []bool{install}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, st, g := runQueue(t, 2, c.hold)
+				q.Pipelines[api.VerbDevice] = g.pipeline()
+				submit := func(ws string, phone bool) store.Job {
+					j, _, err := st.CreateJob(context.Background(), store.Job{
+						App: "driver", Verb: api.VerbDevice, Workspace: ws,
+						Request: api.JobRequest{App: "driver", Options: api.JobOptions{Phone: phone}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					q.Kick()
+					synctest.Wait()
+					return j
+				}
+				var other store.Job
+				for i, phone := range c.jobs {
+					if i > 0 {
+						time.Sleep(10 * time.Second)
+					}
+					j := submit("ws/a", phone)
+					if !g.isRunning(j.ID) {
+						t.Fatalf("job %d of the checkout that has the phone waits", i)
+					}
+					if i == 0 {
+						other = submit("ws/b", exec)
+					}
+					time.Sleep(10 * time.Second)
+					g.finish(j.ID)
+					synctest.Wait()
+				}
+				if c.want > 0 {
+					time.Sleep(c.want - time.Second)
+					synctest.Wait()
+					if g.isRunning(other.ID) {
+						t.Fatalf("another checkout got the phone before %v", c.want)
+					}
+					time.Sleep(time.Second)
+				}
+				synctest.Wait()
+				if !g.isRunning(other.ID) {
+					t.Fatalf("another checkout still waits after %v", c.want)
+				}
+			})
+		})
+	}
 }
 
 func TestDerivedDataIsPerSlot(t *testing.T) {
