@@ -542,7 +542,9 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    Either enters `waiting_for_device` once (which notifies the human webhook, if set) and retries
    that step every 5 s for up to 10 min from the first wait, then ends `needs_human` with that
    action. Each attempt is classified on its own output. Any other failure fails at once. Device
-   jobs wait on the worker, so another build waits at most those 10 minutes.
+   jobs wait on the worker, so another build waits at most those 10 minutes. `eve cancel` ends a
+   waiting job at once, before its worker returns, so not even a server that dies then installs the
+   app after a restart. Ctrl-C does the same to a waiting `eve run device`.
 5. Failure classes: `device.locked` (FBSOpenApplicationErrorDomain 7), `device.unavailable`,
    `device.untrusted_developer`, `device.attestation` ("Unable to Verify App": hint restart the
    phone).
@@ -987,7 +989,7 @@ eve version
 | `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted; streamed, up to the size the log had when asked |
 | `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat; clients reconnect when they stop for 45 s; ends at server shutdown |
 | `GET` | `/v1/jobs/{id}/artifacts/{name}` | |
-| `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1` |
+| `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1`; a job in `waiting_for_device` ends at once |
 | `GET` | `/v1/jobs/{id}/size` | full size report and diff |
 | `POST` | `/v1/jobs/{id}/confirm` | `{reason}`; only in `awaiting_confirmation` |
 | `POST` | `/v1/jobs/{id}/reject` | only in `awaiting_confirmation` |

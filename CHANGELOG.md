@@ -24,6 +24,13 @@
   device type eve.yml names, or test on the odd device. It now takes the runtime that offers the
   wanted type, then the one with the most device types.
 
+### Cancelling a job that waits for the phone
+- `eve cancel` on a `device` job in `waiting_for_device` ends it. The job used to stay as it was:
+  `eve wait` hung until a second cancel, and the next server start installed the app after all.
+  Ctrl-C ends a waiting `eve run device` too.
+- Jobs cancelled that way before this update still count as waiting. Cancel them again before
+  updating, or the server's next start installs them.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for

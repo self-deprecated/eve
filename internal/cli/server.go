@@ -179,6 +179,12 @@ func runCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 			_, _ = fmt.Fprintf(env.Err, "job %s\n", j.ID)
 			sys.Queue.Exec(cmd.Context(), j)
 			j, _ = sys.Store.Get(context.Background(), j.ID)
+			if j.State == api.StateWaitingForDevice && cmd.Context().Err() != nil {
+				// Ctrl-C: left as it is, the server would install the app at its next start.
+				if c, err := sys.Queue.Cancel(context.Background(), j.ID, false); err == nil {
+					j = c
+				}
+			}
 			// Follow parked work (processing, a size-guard pause is reported, not waited on).
 			for j.State == api.StateProcessing || j.State == api.StateDistributing {
 				p := sys.Queue.Pipelines[j.Verb]

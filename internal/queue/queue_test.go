@@ -471,3 +471,71 @@ func TestReuseLeavesAStartedJobAlone(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// A cancel can arrive just before the job starts to wait for the phone: then the worker records it.
+func TestCancelJustBeforeWaitingForThePhone(t *testing.T) {
+	installing, cancelled := make(chan struct{}), make(chan struct{})
+	q, st := setup(t, fakePipeline{run: func(jc *JobCtx) error {
+		_ = jc.Enter(api.StateInstalling, "installing")
+		close(installing)
+		<-cancelled
+		_ = jc.Enter(api.StateWaitingForDevice, "waiting")
+		<-jc.Ctx.Done()
+		return jc.Ctx.Err()
+	}})
+	j := submit(t, st)
+	done := make(chan struct{})
+	go func() { q.Exec(context.Background(), j); close(done) }()
+	<-installing
+	if _, err := q.Cancel(context.Background(), j.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	close(cancelled)
+	<-done
+	if s := get(t, st, j.ID).State; s != api.StateCancelled {
+		t.Fatalf("state %s", s)
+	}
+}
+
+// The cancel is stored before the worker returns, even while an install attempt is still being
+// stopped, so a server that dies right then has nothing to resume.
+func TestCancelWhileWaitingForThePhoneIsRecordedAtOnce(t *testing.T) {
+	waiting, stopped := make(chan struct{}), make(chan struct{})
+	q, st := setup(t, fakePipeline{run: func(jc *JobCtx) error {
+		_ = jc.Enter(api.StateWaitingForDevice, "waiting")
+		close(waiting)
+		<-jc.Ctx.Done()
+		<-stopped
+		if jc.Enter(api.StateLaunching, "launching") == nil {
+			t.Error("a cancelled job went on")
+		}
+		return jc.Ctx.Err()
+	}})
+	j := submit(t, st)
+	ch, stop := q.Hub.Subscribe(j.ID)
+	defer stop()
+	server, kill := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { q.Exec(server, j); close(done) }()
+	<-waiting
+	<-ch
+	got, err := q.Cancel(context.Background(), j.ID, false)
+	if err != nil || got.State != api.StateCancelled {
+		t.Fatalf("%s, %v", got.State, err)
+	}
+	if ev := <-ch; ev.State != api.StateCancelled {
+		t.Fatalf("waiters were told %s", ev.State)
+	}
+	kill() // the worker has not returned yet
+	if err := q.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s := get(t, st, j.ID).State; s != api.StateCancelled {
+		t.Fatalf("recovery made it %s", s)
+	}
+	close(stopped)
+	<-done
+	if evs, _ := st.Events(context.Background(), j.ID, 0); evs[len(evs)-1].State != api.StateCancelled || len(evs) != 3 {
+		t.Fatalf("events %+v", evs)
+	}
+}

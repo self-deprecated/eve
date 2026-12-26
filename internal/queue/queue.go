@@ -469,7 +469,7 @@ func (q *Queue) settle(jc *JobCtx, err error) {
 		q.Log.Error("settle", "job", jc.Job.ID, "err", gerr)
 		return
 	}
-	if cur.State.Terminal() || cur.State.Parked() || cur.State == api.StateWaitingForDevice {
+	if cur.State.Terminal() || cur.State.Parked() {
 		return
 	}
 	switch {
@@ -603,6 +603,23 @@ func (q *Queue) Cancel(ctx context.Context, id string, force bool) (store.Job, e
 	j, err := q.Store.Get(ctx, id)
 	if err != nil {
 		return store.Job{}, err
+	}
+	if j.State == api.StateWaitingForDevice {
+		// Nothing has to stop before the job can end, so record it now: a server that dies before
+		// its worker returns must not install the app after all.
+		done, err := q.transition(ctx, id, store.Transition{From: j.State, To: api.StateCancelled, Message: "cancelled"})
+		if err == nil {
+			if r := q.runner(id); r != nil {
+				r.mu.Lock()
+				r.byUser = true
+				r.mu.Unlock()
+				r.cancel()
+			}
+			return done, nil
+		}
+		if j, err = q.Store.Get(ctx, id); err != nil { // it has moved on
+			return store.Job{}, err
+		}
 	}
 	if j.State.Terminal() {
 		return j, nil

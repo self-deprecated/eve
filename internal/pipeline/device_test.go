@@ -109,6 +109,7 @@ func (s *deviceSim) handle(c run.Cmd) (string, int, error) {
 type deviceHarness struct {
 	q       *queue.Queue
 	secrets []string // every secret a log writer was given
+	d       *Deps
 	st      *store.Store
 	f       *run.Fake
 	repo    string
@@ -138,6 +139,7 @@ func newDeviceHarness(t *testing.T, sim *deviceSim) *deviceHarness {
 			return nopCloser{w}
 		},
 	}
+	h.d = d
 	h.q = queue.New(st, dir, map[api.Verb]queue.Pipeline{api.VerbDevice: NewDevice(d)}, nil, nil)
 	return h
 }
@@ -342,5 +344,125 @@ func TestDeviceGivesTheSourceUpBeforeItNeedsThePhone(t *testing.T) {
 	}
 	if got := h.run(t, api.JobOptions{}); got.State != api.StateSucceeded || !free {
 		t.Fatalf("%s, source free while installing: %v", got.State, free)
+	}
+}
+
+// waitForPhone submits a job for a phone that is away and returns once the job waits for it. Each
+// value sent to retry lets it look once more; run ends when the job's worker returns.
+func waitForPhone(server context.Context, t *testing.T, h *deviceHarness) (j store.Job, retry chan struct{}, run chan struct{}) {
+	t.Helper()
+	retry, run = make(chan struct{}), make(chan struct{})
+	asleep := make(chan struct{}, 1)
+	h.d.Sleep = func(ctx context.Context, _ time.Duration) error {
+		select {
+		case asleep <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-retry:
+			return nil
+		}
+	}
+	j, _, err := h.st.CreateJob(context.Background(), store.Job{App: "driver", Verb: api.VerbDevice, Request: api.JobRequest{
+		App: "driver", Verb: api.VerbDevice, Source: api.JobSource{Path: h.repo},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { h.q.Exec(server, j); close(run) }()
+	<-asleep
+	return j, retry, run
+}
+
+func (h *deviceHarness) state(t *testing.T, id string) api.State {
+	t.Helper()
+	j, err := h.st.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j.State
+}
+
+func TestCancelledWhileWaitingForThePhoneNeverInstalls(t *testing.T) {
+	for _, how := range []string{"cancel", "cancel, then the server stops", "cancel from another process"} {
+		t.Run(how, func(t *testing.T) {
+			sim := &deviceSim{install: []string{away}, launch: []string{ok}}
+			h := newDeviceHarness(t, sim)
+			server, stop := context.WithCancel(context.Background())
+			defer stop()
+			j, retry, run := waitForPhone(server, t, h)
+			if how == "cancel from another process" {
+				if _, _, err := h.st.Transition(context.Background(), j.ID, store.Transition{To: api.StateCancelled}); err != nil {
+					t.Fatal(err)
+				}
+				retry <- struct{}{}
+			} else if _, err := h.q.Cancel(context.Background(), j.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			if how == "cancel, then the server stops" {
+				stop()
+			}
+			<-run
+			tries := len(sim.order)
+			sim.install = []string{ok} // the phone is back
+			if err := h.q.Recover(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if s := h.state(t, j.ID); s != api.StateCancelled || !slices.Equal(sim.order[:2], []string{"build", "install"}) || tries != 2 {
+				t.Fatalf("%s after %v", s, sim.order)
+			}
+			if left, _ := h.st.Queued(context.Background()); len(left) != 0 {
+				t.Fatal("a restart runs it again")
+			}
+		})
+	}
+}
+
+// The phone may come back just as the job is cancelled: either wins, but the job ends, and a job
+// that ended cancelled is never launched afterwards.
+func TestCancelRacingWithThePhoneComingBack(t *testing.T) {
+	for range 25 {
+		sim := &deviceSim{install: []string{away, ok}, launch: []string{ok}}
+		h := newDeviceHarness(t, sim)
+		j, retry, run := waitForPhone(context.Background(), t, h)
+		go func() {
+			select {
+			case retry <- struct{}{}:
+			case <-run:
+			}
+		}()
+		if _, err := h.q.Cancel(context.Background(), j.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		<-run
+		s := h.state(t, j.ID)
+		if s != api.StateCancelled && s != api.StateSucceeded || s == api.StateSucceeded && sim.order[len(sim.order)-1] != "launch" {
+			t.Fatalf("%s after %v", s, sim.order)
+		}
+		if err := h.q.Recover(context.Background()); err != nil || h.state(t, j.ID) != s {
+			t.Fatalf("recovery changed %s: %v", s, err)
+		}
+	}
+}
+
+func TestServerStopWhileWaitingForThePhoneResumesTheJob(t *testing.T) {
+	sim := &deviceSim{install: []string{away, ok}, launch: []string{ok}}
+	h := newDeviceHarness(t, sim)
+	server, stop := context.WithCancel(context.Background())
+	j, _, run := waitForPhone(server, t, h)
+	stop()
+	<-run
+	if s := h.state(t, j.ID); s != api.StateWaitingForDevice {
+		t.Fatalf("the stop made it %s", s)
+	}
+	if err := h.q.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	j, _ = h.st.Get(context.Background(), j.ID)
+	h.q.Exec(context.Background(), j)
+	if s := h.state(t, j.ID); s != api.StateSucceeded || !slices.Equal(sim.order, []string{"build", "install", "install", "launch"}) {
+		t.Fatalf("%s after %v", s, sim.order)
 	}
 }
