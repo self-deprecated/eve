@@ -5,7 +5,7 @@ package server
 
 import (
 	"archive/tar"
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -398,19 +398,45 @@ func (s *Server) getLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_phase", "invalid phase")
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(s.jobDir(j.ID), "logs", phase+".log"))
+	path := filepath.Join(s.jobDir(j.ID), "logs", phase+".log")
+	f, err := os.Open(path)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not_found", "no log for phase "+phase)
 		return
 	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		writeErr(w, http.StatusNotFound, "not_found", "no log for phase "+phase)
+		return
+	}
+	// A log still being written is served up to the size it has now.
+	size := fi.Size()
 	q := r.URL.Query()
 	if q.Get("errors") == "1" && s.ErrorLines != nil {
-		b = []byte(strings.Join(s.ErrorLines(b, 80), "\n") + "\n")
+		b, err := os.ReadFile(path)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "log_unreadable", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, strings.Join(s.ErrorLines(b, 80), "\n")+"\n")
 	} else if n, _ := strconv.Atoi(q.Get("tail")); n > 0 {
-		b = tail(b, n)
+		off, err := tailOffset(f, size, n)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "log_unreadable", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if err := copyLines(w, f, off, size); err != nil {
+			panic(http.ErrAbortHandler) // drop the connection, so the client sees the cut
+		}
+	} else {
+		// With its length declared, a copy that stops early is an error to the client.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		_, _ = io.CopyN(w, f, size)
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write(b)
 }
 
 func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
@@ -721,15 +747,56 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, api.ErrorBody{Error: msg, Code: code})
 }
 
-func tail(b []byte, n int) []byte {
-	sc := bufio.NewScanner(strings.NewReader(string(b)))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-		if len(lines) > n {
-			lines = lines[1:]
+// tailOffset returns where the last n lines of f's first size bytes start, reading backwards.
+func tailOffset(f io.ReaderAt, size int64, n int) (int64, error) {
+	buf := make([]byte, 64<<10)
+	for end := size; end > 0; {
+		b := buf[:min(int64(len(buf)), end)]
+		start := end - int64(len(b))
+		if _, err := f.ReadAt(b, start); err != nil {
+			return 0, err
 		}
+		for i := bytes.LastIndexByte(b, '\n'); i >= 0; i = bytes.LastIndexByte(b[:i], '\n') {
+			at := start + int64(i) + 1
+			if at == size {
+				continue // the log's final newline starts no line
+			}
+			if n--; n == 0 {
+				return at, nil
+			}
+		}
+		end = start
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
+	return 0, nil
+}
+
+// copyLines copies f from off to size to w, with CRLF line ends turned into LF and the last line
+// always ended. A file that got shorter meanwhile is an error.
+func copyLines(w io.Writer, f io.ReaderAt, off, size int64) error {
+	buf := make([]byte, 64<<10)
+	last := byte(0)
+	held := 0 // 1 when buf[0] is a CR held back until the byte after it is known
+	for off < size {
+		b := buf[:min(int64(len(buf)), int64(held)+size-off)]
+		if _, err := f.ReadAt(b[held:], off); err != nil {
+			return err
+		}
+		off += int64(len(b) - held)
+		held = 0
+		if last = b[len(b)-1]; last == '\r' {
+			b, held = b[:len(b)-1], 1
+		}
+		if bytes.Contains(b, []byte("\r\n")) {
+			b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		buf[0] = '\r' // read again only when held
+	}
+	if last != '\n' {
+		_, err := w.Write([]byte("\n"))
+		return err
+	}
+	return nil
 }

@@ -805,7 +805,7 @@ eve version
 | `GET` | `/v1/jobs` | filters `app`, `state`, `limit` |
 | `GET` | `/v1/jobs/{id}` | result document |
 | `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat |
-| `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted |
+| `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted; streamed, up to the size the log had when asked |
 | `GET` | `/v1/jobs/{id}/artifacts/{name}` | |
 | `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1` |
 | `GET` | `/v1/jobs/{id}/size` | full size report and diff |

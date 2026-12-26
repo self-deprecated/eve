@@ -14,6 +14,13 @@
 - `eve pending` asks the server about up to 8 jobs at once instead of one after another, and
   marks everything it showed as collected in one ledger write instead of one per job. With an
   unreachable server it gives up after one timeout instead of one per job. The output is the same.
+### Large logs
+- The server streams a job's log instead of loading it, and finds `?tail=N` by reading back from
+  the end of the file: `--tail 100` of a 20 MB log allocated 67 MB, now 0.2 MB. A tail after a
+  line over 4 MB returned the wrong lines; it returns the last ones.
+- `eve logs` prints the log as it arrives, however long that takes; it gives up only after a
+  minute without data. It used to stop at 60 s in total with no output, and to cut logs at
+  32 MiB without saying so. A log cut short is now an error (exit 69) after the part that came.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

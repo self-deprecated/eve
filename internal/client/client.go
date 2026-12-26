@@ -150,10 +150,6 @@ func decode(resp *http.Response, out any) error {
 	if out == nil {
 		return nil
 	}
-	if s, ok := out.(*string); ok {
-		*s = string(b)
-		return nil
-	}
 	return json.Unmarshal(b, out)
 }
 
@@ -239,8 +235,13 @@ func (c *Client) Jobs(ctx context.Context, app string, limit int) ([]api.Result,
 	return out, err
 }
 
-// Log returns a phase's log; errorsOnly asks the server for the relevant lines only.
-func (c *Client) Log(ctx context.Context, id, phase string, errorsOnly bool, tail int) (string, error) {
+// logIdle is how long Log waits for the server's next bytes (shortened in tests).
+var logIdle = time.Minute
+
+// Log copies a phase's log to w as it arrives; errorsOnly asks the server for the relevant lines
+// only. It may take as long as it needs while bytes keep coming. A log that is cut short is an
+// error, after w got the part that arrived.
+func (c *Client) Log(ctx context.Context, w io.Writer, id, phase string, errorsOnly bool, tail int) error {
 	q := url.Values{}
 	if errorsOnly {
 		q.Set("errors", "1")
@@ -248,9 +249,52 @@ func (c *Client) Log(ctx context.Context, id, phase string, errorsOnly bool, tai
 	if tail > 0 {
 		q.Set("tail", strconv.Itoa(tail))
 	}
-	var s string
-	err := c.doJSON(ctx, "GET", "/v1/jobs/"+url.PathEscape(id)+"/logs/"+url.PathEscape(phase)+"?"+q.Encode(), nil, &s)
-	return s, err
+	cctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(logIdle, func() { cancel(fmt.Errorf("no data for %s", logIdle)) })
+	defer idle.Stop()
+	resp, err := c.req(cctx, "GET", "/v1/jobs/"+url.PathEscape(id)+"/logs/"+url.PathEscape(phase)+"?"+q.Encode(), nil, "")
+	if err != nil {
+		if ctx.Err() == nil && cctx.Err() != nil {
+			return &ErrUnreachable{context.Cause(cctx)}
+		}
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return decode(resp, nil)
+	}
+	body := &idleReader{r: resp.Body, idle: idle}
+	n, err := io.Copy(w, body)
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case body.err == nil:
+		return err // w failed, not the server
+	case cctx.Err() != nil:
+		err = context.Cause(cctx)
+	}
+	return fmt.Errorf("log cut short after %d bytes: %w", n, &ErrUnreachable{err})
+}
+
+// idleReader runs the idle timer only while it waits for r, so a reader of the output that
+// pauses (a pager) is not taken for a stalled server. err is the error that ended r, if any.
+type idleReader struct {
+	r    io.Reader
+	idle *time.Timer
+	err  error
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	r.idle.Reset(logIdle)
+	n, err := r.r.Read(p)
+	r.idle.Stop()
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+	return n, err
 }
 
 // Artifact opens one of an exec job's artifacts. A directory (a name ending in "/") arrives as a
