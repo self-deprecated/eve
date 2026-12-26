@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Uploads unpacked once
+- An upload is unpacked straight into the job's workspace. It used to be unpacked, then copied: a
+  cheap clone on APFS, but every file written twice on other filesystems.
+- A crash while the workspace was being made could leave part of the source, which the resumed job
+  then built. It is now made in `src.tmp` and renamed to `src` once whole. A job an older server
+  left unfinished is resumed from its complete `unpacked` copy.
+- Unpacking reuses one copy buffer instead of allocating one per file.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
