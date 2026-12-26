@@ -463,7 +463,7 @@ func (c *Client) Wait(ctx context.Context, id string, o WaitOptions) (api.Result
 		case <-time.After(delay):
 		}
 		if errors.Is(err, errSilent) {
-			c.HTTP.CloseIdleConnections() // or HTTP/2 would send the next request down the dead connection
+			c.http().CloseIdleConnections() // or HTTP/2 would send the next request down the dead connection
 		}
 	}
 }
@@ -486,7 +486,7 @@ func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error)
 		case <-time.After(retry.next()):
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			c.HTTP.CloseIdleConnections() // as in Wait: the connection went silent
+			c.http().CloseIdleConnections() // as in Wait: the connection went silent
 		}
 	}
 }
