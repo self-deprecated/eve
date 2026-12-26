@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/self-deprecated/eve/internal/trace"
+
 	"github.com/self-deprecated/eve/internal/run"
 )
 
@@ -85,7 +87,7 @@ func (s SimSpec) common() []string {
 // script whose environment changed runs again. Without it, one that declares outputs but not every
 // file it reads would be skipped, and leave the last job's output, when builds share a source path.
 func jobSetting(job string) []string {
-	if job == "" {
+	if job == "" || trace.Proto("job") {
 		return nil
 	}
 	return []string{"EVE_JOB=" + job}

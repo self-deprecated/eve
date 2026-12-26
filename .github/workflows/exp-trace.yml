@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [check, tests, release]
+        part: [causes, sim]
     steps:
       - uses: actions/checkout@v7
         with:

@@ -62,6 +62,19 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 		ws.jc.Note(plan.String())
 	}
 	start := logSize(path)
+	if trace.Proto("resolved") {
+		pins := filepath.Join(ws.projectDir, ws.project, "project.xcworkspace", "xcshareddata", "swiftpm", "Package.resolved")
+		kept := ws.jc.DerivedData(ws.jc.Job.Verb) + ".resolved"
+		if b, rerr := os.ReadFile(kept); rerr == nil && !fileExists(pins) {
+			_ = os.MkdirAll(filepath.Dir(pins), 0o755)
+			_ = os.WriteFile(pins, b, 0o644)
+		}
+		defer func() {
+			if b, rerr := os.ReadFile(pins); rerr == nil {
+				_ = os.WriteFile(kept, b, 0o600)
+			}
+		}()
+	}
 	err = d.writeLog(ws, path, xcodebuild)
 	ended, failing := d.built(ws, path, start, err)
 	if err == nil || !t.Incremental() || ws.jc.Ctx.Err() != nil || ended && failing == nil {

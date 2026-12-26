@@ -33,6 +33,9 @@ func init() {
 	Point("process", "main")
 }
 
+// Proto reports whether $EVE_PROTO names a throwaway prototype.
+func Proto(n string) bool { return strings.Contains(os.Getenv("EVE_PROTO"), n) }
+
 func On() bool { return out != nil }
 
 func sec(t time.Time) float64 { return float64(t.UnixMicro()) / 1e6 }

@@ -21,9 +21,9 @@ def compiled(p):
     return len(re.findall(r"^SwiftCompile normal \S+ [~/].*?\.swift \(in target", s, re.M))
 def joblog(j, *names): return max([compiled(f"{DATA}/jobs/{j}/logs/{n}.log") for n in names] or [0])
 SERVER = None
-def serve():
+def serve(proto=""):
     global SERVER
-    SERVER = subprocess.Popen([EVE, "--config", CONF, "serve"], env=dict(os.environ, EVE_TRACE=TRACE, EVE_CONFIG_DIR=R + "/conf"), stdout=open(R + "/server.log", "a"), stderr=subprocess.STDOUT)
+    SERVER = subprocess.Popen([EVE, "--config", CONF, "serve"], env=dict(os.environ, EVE_TRACE=TRACE, EVE_PROTO=proto, EVE_CONFIG_DIR=R + "/conf"), stdout=open(R + "/server.log", "a"), stderr=subprocess.STDOUT)
     for _ in range(600):
         if subprocess.run("curl -s -o /dev/null http://127.0.0.1:4790/v1/version", shell=True).returncode == 0: return
         time.sleep(0.05)
@@ -37,12 +37,18 @@ def eve(name, cwd, verb, *args, want=0, show=True):
     if (r.returncode == 0) != (want == 0) or show == "all": say("OUTPUT", r.stdout[-3500:])
     return j
 SIGN = "CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER="
+MARKS = ["Command line", "Resolve Package Graph", "Resolved source", "Prepare packages", "CreateBuildRequest", "CreateBuildDescription", "Build description signature", "ClangStatCache", "** "]
 def bare(name, cwd, cmd, want=0, env=None):
     """What a person types in the open project."""
     log = f"{R}/logs/{len(ROWS):03d}.log"
     e = dict(os.environ, NSUnbufferedIO="YES", LANG="en_US.UTF-8", **(env or {}))
-    t0 = time.time(); r = subprocess.run(cmd, shell=True, cwd=cwd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=e); t1 = time.time()
-    row("person", name, t0, t1, r.returncode, compiled=compiled(log))
+    t0 = time.time(); r = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=e, text=True, errors="replace"); marks = {}
+    with open(log, "w") as f:
+        for l in r.stdout:
+            f.write(l); k = next((k for k in MARKS if l.startswith(k)), None)
+            if k and k not in marks: marks[k] = round(time.time() - t0, 2)
+    r.wait(); t1 = time.time()
+    row("person", name, t0, t1, r.returncode, compiled=compiled(log), marks=marks)
     if (r.returncode == 0) != (want == 0): say("OUTPUT", open(log, errors="replace").read()[-3500:])
 def build(dd="dd"): return f"xcodebuild build -project Demo.xcodeproj -scheme Demo -configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=arm64 -derivedDataPath {R}/{dd} {SIGN}"
 def test(dev, extra=""): return f"rm -rf {R}/T.xcresult; xcodebuild test -project Demo.xcodeproj -scheme Demo -configuration Debug -destination 'platform=iOS Simulator,id={dev}' -parallel-testing-enabled NO -collect-test-diagnostics never -resultBundlePath {R}/T.xcresult -derivedDataPath {R}/dd {extra} {SIGN}"
@@ -111,6 +117,46 @@ def part_tests():
     app.eveyml(A, "demo", T)
     def reboot(i): sh(f"xcrun simctl shutdown {dev}", show=False); settle(30); eve("unit tests, warm Simulator was shut down", A, "check")
     times(3, reboot)
+
+def part_causes():
+    """A bare no-op build, then with one thing at a time done as eve does it for every job."""
+    A = checkout("A"); serve(); eve("exec, to install XcodeGen", A, "exec", "--", "scripts/hello.sh"); P = person()
+    bare("cold: first build", P, build()); settle(120); n = [0]
+    RES = "Demo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"; say(sh(f"ls -la {RES}; cat {RES}/Package.resolved", P))
+    regen = f"rm -rf Demo.xcodeproj; {XG} generate --quiet"
+    keep = f"cp -Rp {RES} {R}/res; {regen}; mkdir -p {RES}; cp -p {R}/res/* {RES}/; rm -rf {R}/res"
+    def v(name, pre="true", extra="", tmp=False):
+        def f(i):
+            n[0] += 1; env = {}; sh(pre, P, False)
+            if tmp: t = f"{R}/tmp{n[0]}"; os.makedirs(t); env["TMPDIR"] = t
+            bare(name, P, build() + " " + extra.replace("N", str(n[0])), env=env)
+        return f
+    times(4, v("no-op: bare"), v("no-op: new TMPDIR", tmp=True), v("no-op: EVE_JOB changes", extra="EVE_JOB=jN"), v("no-op: project regenerated, Package.resolved kept", keep),
+        v("no-op: project regenerated, no Package.resolved", regen), v("no-op: all three, as eve", regen, "EVE_JOB=jN", True),
+        v("no-op: bare, -skipPackageUpdates", extra="-skipPackageUpdates"), v("no-op: as eve but Package.resolved kept", keep, "EVE_JOB=jN", True))
+    stop(); serve(); eve("eve's first check", A, "check"); settle(60)
+    def e(name, proto):
+        def f(i): stop(); serve(proto); eve(name, A, "check")
+        return f
+    eve("eve, saves its pins", A, "check"); stop(); serve("resolved"); eve("eve, saves its pins", A, "check")
+    times(4, e("eve no-op: as it is", ""), e("eve no-op: keeps Package.resolved", "resolved"), e("eve no-op: one TMPDIR per slot", "tmp"), e("eve no-op: no EVE_JOB", "job"), e("eve no-op: all three", "resolved,tmp,job"))
+
+def part_sim():
+    """Checks with tests: a new device, the same one once settled, and two groups in one or two xcodebuilds."""
+    A = checkout("A"); serve(); eve("first job ever, no tests", A, "check"); app.eveyml(A, "demo", "check: {test: true}\n"); settle(60)
+    eve("first check with tests: new device in the job, app already built", A, "check"); P = person()
+    def one(d): sh(f"xcrun simctl spawn {d} launchctl disable system/com.apple.apsd; xcrun simctl spawn {d} launchctl bootout system/com.apple.apsd", show=False)
+    [one(d) for d in booted()]; settle(200); eve("warm device, settled", A, "check")
+    dev = booted()[0]
+    bare("person: first test", P, test(dev)); settle(60)
+    g = lambda *k: " ".join(f"-only-testing:DemoTests/Unit{x}Tests" for x in k)
+    times(3, lambda i: bare("two groups: two xcodebuilds", P, test(dev, g(0, 1, 2)) + "; " + test(dev, g(3, 4))), lambda i: bare("two groups: one xcodebuild", P, test(dev, g(0, 1, 2, 3, 4))))
+    def new(i):
+        if left() < 720: say("deadline: skipped"); return
+        for d in booted(): sh(f"xcrun simctl shutdown {d}; xcrun simctl delete {d}", show=False)
+        settle(60); eve("device gone (idle 6 h, 50 checks, odd failure): new one in the job", A, "check"); [one(d) for d in booted()]
+        settle(200); eve("same device, booted and settled beforehand", A, "check"); eve("and again", A, "check")
+    times(2, new)
 
 def part_smoke():
     A = checkout("A"); serve(); eve("smoke", A, "exec", "--", "scripts/hello.sh", want=1); bare("smoke", A, "scripts/hello.sh")

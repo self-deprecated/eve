@@ -189,6 +189,9 @@ func (d *Deps) prepareAt(jc *queue.JobCtx, tree *incremental.Tree) (*workspace, 
 		return nil, d.configErr(jc, "no Xcode selected: "+err.Error())
 	}
 	tmp := filepath.Join(jc.Dir, "tmp")
+	if trace.Proto("tmp") {
+		tmp = filepath.Join(d.Config.DataDir, fmt.Sprintf("tmp-slot-%d", jc.Slot))
+	}
 	_ = os.MkdirAll(tmp, 0o700)
 	name := ""
 	if u != nil {
