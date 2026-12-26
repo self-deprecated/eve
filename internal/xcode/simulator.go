@@ -120,6 +120,7 @@ type SimRuntime struct {
 	Version    string `json:"version"`
 	// BuildVersion tells two builds of one version apart (betas); Identifier does not.
 	BuildVersion string          `json:"buildversion"`
+	Root         string          `json:"runtimeRoot"`
 	IsAvailable  bool            `json:"isAvailable"`
 	DeviceTypes  []SimDeviceType `json:"supportedDeviceTypes"`
 }
