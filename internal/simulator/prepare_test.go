@@ -41,6 +41,8 @@ type idleMac struct {
 	built   int    // exit code of building the dyld shared cache
 	during  func() // called while it is built
 	said    []string
+	bg      map[int]bool // process of a device → in the background
+	bgFails func(on bool) bool
 }
 
 const bootTime = 40 * time.Second
@@ -62,6 +64,18 @@ func onIdleMac(t *testing.T, do func(x *idleMac)) {
 		}
 		x.end(j)
 		x.log = nil
+		x.bg = map[int]bool{}
+		old := xcode.Background
+		defer func() { xcode.Background = old }()
+		xcode.Background = func(pid int, on bool) error {
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.bgFails != nil && x.bgFails(on) {
+				return errors.New("not permitted")
+			}
+			x.bg[pid] = on
+			return nil
+		}
 		do(x)
 	})
 }
@@ -75,6 +89,13 @@ func (x *idleMac) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		return run.Result{}, nil
 	case "pmset":
 		_, _ = io.WriteString(c.Stdout, x.power+"\n")
+		return run.Result{}, nil
+	case "ps": // device n is process n, and has one child, n0
+		for id, d := range x.devs {
+			if d.State == "Booted" {
+				_, _ = fmt.Fprintf(c.Stdout, "%s 1 launchd_sim /Users/me/Devices/%s/data/var/run/launchd_bootstrap.plist\n%s0 %s /iOS/SpringBoard\n", id[35:], id, id[35:], id[35:])
+			}
+		}
 		return run.Result{}, nil
 	case "plutil":
 		_, _ = io.WriteString(c.Stdout, "{}")
@@ -189,15 +210,24 @@ func TestPrepareMakesTheDeviceTheNextCheckWants(t *testing.T) {
 	onIdleMac(t, func(x *idleMac) {
 		x.gone()
 		began := time.Now()
+		go func() {
+			time.Sleep(bootTime / 2)
+			if !x.bg[2] || !x.bg[20] {
+				t.Errorf("not booting in the background: %v", x.bg)
+			}
+		}()
 		if note, done := x.prepare(); note == "" || !done || time.Since(began) < settleTime {
 			t.Fatalf("%q %v after %v", note, done, time.Since(began))
+		}
+		if x.bg[2] || x.bg[20] {
+			t.Fatalf("left in the background: %v", x.bg)
 		}
 		ds := x.devices()
 		if len(ds) != 2 || ds[0].Warm != "" || ds[1].Warm != "iPhone iOS" || ds[1].Uses != 0 || ds[1].PreparedAt.IsZero() {
 			t.Fatalf("%+v", ds)
 		}
 		x.log = nil
-		time.Sleep(bootLimit)
+		time.Sleep(idleLimit)
 		if note, done := x.prepare(); note != "" || !done || len(x.log) != 0 {
 			t.Fatalf("prepared a second: %q %v", note, x.log)
 		}
@@ -236,6 +266,9 @@ func TestACheckTakesOverABootInProgress(t *testing.T) {
 				ds := x.devices()
 				if d := ds[len(ds)-1]; !strings.Contains(note, "taken over") || d.UDID != id || d.JobID != j.ID || x.devs[id].State != "Booted" {
 					t.Fatalf("%q %+v", note, ds)
+				}
+				if n := int(id[35] - '0'); x.bg[n] || x.bg[n*10] {
+					t.Fatalf("the check has a device in the background: %v", x.bg)
 				}
 				if slices.ContainsFunc(x.log, func(s string) bool { return strings.HasPrefix(s, "shutdown") }) {
 					t.Fatal(x.log)
@@ -343,7 +376,7 @@ func TestPrepareBootsNothingUnasked(t *testing.T) {
 	}{
 		{"off", func(x *idleMac) { x.m.Settings.PrepareWithin = &zero }, true},
 		{"cleanup off", func(x *idleMac) { x.m.Settings.IdleTimeout, x.m.Settings.DeleteAfter = &zero, &zero }, true},
-		{"no check for a day", func(x *idleMac) { x.skipped = 24 * time.Hour }, true},
+		{"no check for 6 hours", func(x *idleMac) { x.skipped = 6 * time.Hour }, true},
 		{"no check within the setting", func(x *idleMac) { x.m.Settings.PrepareWithin, x.skipped = &short, time.Hour }, true},
 		{"memory pressure", func(x *idleMac) { x.level = "2\n8" }, false},
 		{"too few cores", func(x *idleMac) { x.level = "1\n4" }, false},
@@ -426,7 +459,60 @@ func TestShutdownLeavesAPreparedDeviceToTheNextServer(t *testing.T) {
 	})
 }
 
-func TestSweepKeepsOneWarmDeviceForTheNextCheckForADay(t *testing.T) {
+func TestADeviceThatCannotBootInTheBackgroundIsNotPrepared(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.bgFails = func(on bool) bool { return on }
+		if _, err := x.m.WhileIdle(context.Background(), x.tools, func(string) {}); err == nil {
+			t.Fatal("no error")
+		}
+		if d := x.devices()[1]; d.Warm != "" || !d.Settled || x.devs[d.UDID].State != "Shutdown" {
+			t.Fatalf("%+v", d)
+		}
+	})
+}
+
+func TestACheckGetsANewDeviceIfThePreparedOneStaysInTheBackground(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.bgFails = func(on bool) bool { return !on }
+		x.prepare()
+		prepared := x.devices()[1].UDID
+		id, _, err := x.m.Warm(context.Background(), x.tools, "iPhone", "iOS", x.job(api.VerbCheck, api.StateTesting).ID)
+		if err != nil || id == prepared || x.bg[int(id[35]-'0')] {
+			t.Fatalf("%s %v, %v", id, err, x.bg)
+		}
+	})
+}
+
+// By default nothing stays booted longer than before devices were prepared.
+func TestByDefaultNothingStaysBootedPastWarmIdle(t *testing.T) {
+	for _, state := range []string{"used", "prepared"} {
+		onIdleMac(t, func(x *idleMac) {
+			if state == "prepared" {
+				d := x.devices()[0]
+				x.m.Retire(context.Background(), x.tools, d.UDID, d.JobID)
+				x.skipped = WarmIdle - time.Hour
+				x.prepare()
+			}
+			x.skipped = WarmIdle
+			if err := x.m.Sweep(context.Background(), x.tools); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range x.devs {
+				if d.State != "Shutdown" {
+					t.Errorf("%s: left booted: %+v", state, d)
+				}
+			}
+			if note, _ := x.prepare(); note != "" {
+				t.Errorf("%s: %s", state, note)
+			}
+		})
+	}
+}
+
+func TestSweepKeepsOneWarmDeviceForTheNextCheckForADayIfAsked(t *testing.T) {
+	day := config.Duration(24 * time.Hour)
 	booted := func(x *idleMac) (n int) {
 		if err := x.m.Sweep(context.Background(), x.tools); err != nil {
 			t.Fatal(err)
@@ -451,6 +537,7 @@ func TestSweepKeepsOneWarmDeviceForTheNextCheckForADay(t *testing.T) {
 		x.end(b)
 	}
 	onIdleMac(t, func(x *idleMac) {
+		x.m.Settings.PrepareWithin = &day
 		second(x)
 		for _, c := range []struct {
 			after time.Duration
@@ -463,12 +550,14 @@ func TestSweepKeepsOneWarmDeviceForTheNextCheckForADay(t *testing.T) {
 		}
 	})
 	onIdleMac(t, func(x *idleMac) {
+		x.m.Settings.PrepareWithin = &day
 		x.skipped, x.level = WarmIdle, "4\n8"
 		if n := booted(x); n != 0 {
 			t.Fatal("kept a device past WarmIdle under memory pressure")
 		}
 	})
 	onIdleMac(t, func(x *idleMac) { // prepared late in the day: it goes when the day is over
+		x.m.Settings.PrepareWithin = &day
 		d := x.devices()[0]
 		x.m.Retire(context.Background(), x.tools, d.UDID, d.JobID)
 		x.skipped = 23 * time.Hour

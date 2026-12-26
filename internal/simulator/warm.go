@@ -62,7 +62,7 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 	var stopping sync.WaitGroup
 	defer stopping.Wait() // under the lifecycle lock; it takes less time than a boot
 	for _, d := range ds {
-		if d.Warm != "" && d.Warm != key && m.now().Sub(d.PreparedAt) < bootLimit && !m.inUse(ctx, d, job) {
+		if d.Warm != "" && d.Warm != key && m.now().Sub(d.PreparedAt) < idleLimit && !m.inUse(ctx, d, job) {
 			stopping.Go(func() { m.abandon(ctx, tools, d) })
 		}
 	}
@@ -112,6 +112,12 @@ func (m *Manager) reuse(ctx context.Context, tools xcode.Tools, d store.Simulato
 		}
 		if actual.Name != d.Name {
 			return errors.New("device renamed")
+		}
+		if actual.State != "Shutdown" {
+			// Out of the background it was booted in, also if the server that did so crashed.
+			if err := tools.SetSimulatorBackground(ctx, d.UDID, false); err != nil && !d.PreparedAt.IsZero() {
+				return err
+			}
 		}
 		if !d.PreparedAt.IsZero() {
 			limit := m.bootLeft(d)

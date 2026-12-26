@@ -78,8 +78,9 @@ type SimulatorSettings struct {
 	// keep devices). A device whose job succeeded goes at the next sweep, unless this is zero.
 	DeleteAfter      *Duration `yaml:"deleteAfter"`
 	ProtectedDevices []string  `yaml:"protectedDevices"`
-	// PrepareWithin keeps one Simulator booted for the next check while the server is idle, if a
-	// check used one this recently (nil: 24h; zero: never boot one ahead of a check).
+	// PrepareWithin is how long after the last check an idle server sees to it that one Simulator is
+	// booted for the next (nil: 6h, as long as a used one stays booted anyway; longer keeps that one
+	// for as long; zero: never boot one ahead of a check).
 	PrepareWithin *Duration `yaml:"prepareWithin"`
 }
 
@@ -90,7 +91,7 @@ func (s SimulatorSettings) PrepareFor() time.Duration {
 		return 0
 	}
 	if s.PrepareWithin == nil {
-		return 24 * time.Hour
+		return 6 * time.Hour
 	}
 	return time.Duration(*s.PrepareWithin)
 }

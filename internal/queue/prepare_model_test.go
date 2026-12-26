@@ -40,6 +40,7 @@ type slowSim struct {
 	xcode.SimDevice
 	booted bool          // ever
 	left   time.Duration // of the boot in progress
+	bg     bool          // in the background band, where it boots at a third of the pace
 }
 
 func (w *slowSims) wrong(format string, args ...any) {
@@ -62,6 +63,15 @@ func (w *slowSims) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		_, _ = io.WriteString(c.Stdout, "{}")
 		return run.Result{}, nil
 	case "pmset":
+		return run.Result{}, nil
+	case "ps":
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for id, d := range w.devs {
+			if d.State == "Booted" {
+				_, _ = fmt.Fprintf(c.Stdout, "%d 1 launchd_sim /Devices/%s/data\n", simPid(id), id)
+			}
+		}
 		return run.Result{}, nil
 	case "sysctl":
 		w.mu.Lock()
@@ -134,6 +144,19 @@ func (w *slowSims) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 	return run.Result{}, nil
 }
 
+func simPid(id string) (n int) { _, _ = fmt.Sscanf(id[24:], "%X", &n); return n }
+
+func (w *slowSims) background(pid int, on bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for id, d := range w.devs {
+		if simPid(id) == pid {
+			d.bg = on
+		}
+	}
+	return nil
+}
+
 // booting is how many devices are booting.
 func (w *slowSims) booting() (n int) {
 	for _, d := range w.devs {
@@ -152,7 +175,11 @@ func (w *slowSims) turn(ctx context.Context) {
 		n := w.booting()
 		for _, d := range w.devs {
 			if d.State == "Booted" && d.left > 0 {
-				if d.left -= step / time.Duration(n); d.left <= 0 {
+				pace := step / time.Duration(n)
+				if d.bg {
+					pace /= 3
+				}
+				if d.left -= pace; d.left <= 0 {
 					d.booted = true
 				}
 			}
@@ -232,6 +259,9 @@ func live(t *testing.T, hs []happening, prepare time.Duration) (out outcome) {
 		}
 		out.got = make([]time.Duration, len(hs))
 		w := &slowSims{devs: map[string]*slowSim{}, users: map[string]string{}}
+		old := xcode.Background
+		defer func() { xcode.Background = old }()
+		xcode.Background = w.background
 		w.observe = func() {
 			ds, err := st.Simulators(context.Background())
 			if err != nil {
@@ -291,8 +321,8 @@ func live(t *testing.T, hs []happening, prepare time.Duration) (out outcome) {
 				if other := w.users[id]; other != "" {
 					w.wrong("%s given to %s while %s used it", id, jc.Job.ID, other)
 				}
-				if d := w.devs[id]; d == nil || d.State != "Booted" || d.left > 0 {
-					w.wrong("%s given out but not booted", id)
+				if d := w.devs[id]; d == nil || d.State != "Booted" || d.left > 0 || d.bg {
+					w.wrong("%s given out not booted, or in the background", id)
 				}
 				w.users[id] = jc.Job.ID
 				w.mu.Unlock()
@@ -475,8 +505,9 @@ func TestPreparingNeverDelaysAJob(t *testing.T) {
 		for i := range stories {
 			// Not in parallel: package simulator counts the checks that wait in the whole process.
 			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				window := []time.Duration{6 * time.Hour, 24 * time.Hour}[i%2] // the default, and longer
 				hs := story(rand.New(rand.NewPCG(uint64(i), 1)))
-				with, without := live(t, hs, 24*time.Hour), live(t, hs, 0)
+				with, without := live(t, hs, window), live(t, hs, 0)
 				if without.boots > 0 || with.late > 0 {
 					t.Errorf("%d boots with preparing off, %d long after the last check", without.boots, with.late)
 				}

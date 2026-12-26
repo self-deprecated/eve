@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	bootLimit   = 4 * time.Minute        // a prepared device that has not booted by then is given up
-	settleTime  = 2 * time.Minute        // from the start of a boot until iOS's own setup is over
+	bootLimit   = 4 * time.Minute        // a check that takes over a boot gives it up after this
+	idleLimit   = 10 * time.Minute       // the same while nobody waits: in the background it is slower
+	settleTime  = 2 * time.Minute        // after a boot, until iOS's own setup is over
 	prepareLook = 500 * time.Millisecond // how often a preparation looks whether a job wants it gone
 )
 
@@ -163,9 +164,12 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools, deviceType, run
 			return none, chooseAgain, nil
 		case state == "Shutdown":
 			d.PreparedAt = m.now()
-			return d, bootIt, m.Store.SetSimulatorPrepared(ctx, d.UDID, d.PreparedAt)
-		case m.now().Sub(d.PreparedAt) < bootLimit: // an earlier server began it
-			return d, bootIt, nil
+			if err := m.Store.SetSimulatorPrepared(ctx, d.UDID, d.PreparedAt); err != nil {
+				return none, nothingToDo, err
+			}
+			return d, bootIt, m.begin(ctx, tools, d)
+		case m.now().Sub(d.PreparedAt) < idleLimit: // an earlier server began it
+			return d, bootIt, tools.SetSimulatorBackground(ctx, d.UDID, true)
 		}
 		return none, nothingToDo, nil
 	}
@@ -175,29 +179,52 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools, deviceType, run
 		return none, nothingToDo, err
 	}
 	// Even if the server is stopping: an unrecorded device would be nobody's.
-	return d, bootIt, m.Store.RegisterPreparedSimulator(context.WithoutCancel(ctx), d.UDID, d.Name, d.JobID, d.Warm, d.PreparedAt)
+	if err := m.Store.RegisterPreparedSimulator(context.WithoutCancel(ctx), d.UDID, d.Name, d.JobID, d.Warm, d.PreparedAt); err != nil {
+		return none, nothingToDo, err
+	}
+	return d, bootIt, m.begin(ctx, tools, d)
 }
 
-// bringUp boots d and stays with it until it has booted and settled, a check has taken it, or a
+// begin starts to boot d in the background band, so that a job that comes meanwhile goes first, or
+// not at all. It holds the lifecycle lock, as choose does, so that no check has taken d yet.
+func (m *Manager) begin(ctx context.Context, tools xcode.Tools, d store.Simulator) error {
+	start, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	err := tools.StartSimulator(start, d.UDID)
+	if err == nil {
+		err = tools.SetSimulatorBackground(start, d.UDID, true)
+	}
+	if err != nil && ctx.Err() == nil {
+		m.retire(ctx, tools, d, "")
+	}
+	return err
+}
+
+// bringUp stays with the boot of d until it has booted and settled, a check has taken it, or a
 // job has no use for it. It returns what prepare does.
 func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simulator) (string, bool, error) {
 	boot, stop := context.WithCancel(ctx)
 	booted, exited := make(chan error, 1), make(chan struct{})
 	go func() {
 		defer close(exited)
-		booted <- tools.AwaitBoot(boot, d.UDID, m.bootLeft(d))
+		booted <- tools.AwaitBoot(boot, d.UDID, idleLimit)
 	}()
-	defer func() { stop(); <-exited }()
+	defer func() {
+		stop()
+		<-exited
+		// Whoever has it now. If this fails, the next check does it, or does without the device.
+		_ = tools.SetSimulatorBackground(context.WithoutCancel(ctx), d.UDID, false)
+	}()
 	look := time.NewTicker(prepareLook)
 	defer look.Stop()
-	ready := false
+	var ready time.Time
 	for {
 		var failed error
 		select {
 		case <-ctx.Done():
 			return "", true, ctx.Err()
 		case failed = <-booted:
-			ready = true
+			ready = m.now()
 		case <-look.C:
 		}
 		if ctx.Err() != nil {
@@ -212,7 +239,7 @@ func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simula
 				return "the Simulator being prepared was taken over", true, nil
 			}
 			if m.wanted(ctx, ds) {
-				if ready && m.now().Sub(d.PreparedAt) >= settleTime {
+				if !ready.IsZero() && m.now().Sub(ready) >= settleTime {
 					return "prepared a Simulator for the next check", true, nil
 				}
 				continue
@@ -318,16 +345,16 @@ func (m *Manager) wanted(ctx context.Context, ds []store.Simulator) bool {
 	return false
 }
 
-// bootLeft is how long to wait for a prepared device: what is left of its boot's limit, or a
-// moment for one that should have booted long ago.
+// bootLeft is how long a check waits for a prepared device.
 func (m *Manager) bootLeft(d store.Simulator) time.Duration {
-	return max(bootLimit-m.now().Sub(d.PreparedAt), 30*time.Second)
+	return max(bootLimit-m.now().Sub(d.PreparedAt), bootLimit/2)
 }
 
 // keep reports whether d, unused for WarmIdle, stays for the next check: the latest warm device
-// does while a check used one within simulators.prepareWithin and this Mac has memory to spare.
+// does while a check used one within simulators.prepareWithin, if that is set longer than WarmIdle, and
+// this Mac has memory to spare.
 func (m *Manager) keep(ctx context.Context, tools xcode.Tools, d store.Simulator, all []store.Simulator) bool {
-	if !m.expected(all) {
+	if m.Settings.PrepareFor() <= WarmIdle || !m.expected(all) {
 		return false
 	}
 	for _, o := range all {

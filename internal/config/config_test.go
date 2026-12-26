@@ -233,8 +233,8 @@ func TestPrepareWithin(t *testing.T) {
 		want    time.Duration
 		invalid bool
 	}{
-		{"", 24 * time.Hour, false},
-		{"simulators: {prepareWithin: 6h}\n", 6 * time.Hour, false},
+		{"", 6 * time.Hour, false},
+		{"simulators: {prepareWithin: 24h}\n", 24 * time.Hour, false},
 		{"simulators: {prepareWithin: 0s}\n", 0, false},
 		{"simulators: {idleTimeout: 0s, deleteAfter: 0s}\n", 0, false}, // nothing would stop the device
 		{"simulators: {prepareWithin: -1s}\n", 0, true},

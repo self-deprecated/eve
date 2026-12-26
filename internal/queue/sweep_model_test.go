@@ -47,6 +47,9 @@ func (w *simWorld) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		return run.Result{}, nil
 	}
 	fail := run.Result{ExitCode: 1}
+	if filepath.Base(c.Name) == "ps" { // no harm to a device that was never in the background
+		return fail, nil
+	}
 	switch sub := c.Args[1]; sub {
 	case "list":
 		ds := []xcode.SimDevice{}
