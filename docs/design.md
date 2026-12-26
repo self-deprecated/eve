@@ -186,9 +186,6 @@ one until it expires, §20); isolating one app's builds from another's credentia
   eve.lock                        flock shared by `serve` and `eve run` for the allocator and worker
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
   latest-build-<ASC app id>.json  what the last complete build-number lookup covered (§6.3); safe to delete
-  derived/<app>/<verb>/           persistent DerivedData per app and verb
-  derived/<app>/<verb>/           persistent DerivedData per app and verb (and slot, §5.6)
-  derived/<app>/<verb>/           persistent DerivedData per app and verb (-2 … for jobs at once, §5.6)
   derived/<app>/<verb>/           persistent DerivedData per app and verb (and -2 …, §5.6)
   derived/<app>/<verb>.work/      check, device: the source tree it was last built from (src/), and
                                   what eve knows about the pair (state.json)
@@ -944,10 +941,8 @@ eve version
 | `POST` | `/v1/jobs` | `{app, verb, source:{sha256\|path}, options, notifyUrls[], idempotencyKey}` → `201 {id}` (or `200` for an existing job) |
 | `GET` | `/v1/jobs` | filters `app`, `state`, `limit` |
 | `GET` | `/v1/jobs/{id}` | result document |
-| `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat |
 | `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted; streamed, up to the size the log had when asked |
 | `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat; clients reconnect when they stop for 45 s; ends at server shutdown |
-| `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted |
 | `GET` | `/v1/jobs/{id}/artifacts/{name}` | |
 | `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1` |
 | `GET` | `/v1/jobs/{id}/size` | full size report and diff |
@@ -1387,14 +1382,10 @@ stdin and Doppler's stdout is discarded. Apple serves a key's `.p8` exactly once
 writes it to a 0600 `O_EXCL` file in `$XDG_RUNTIME_DIR` (or the temp directory); eve deletes it
 once every config has the key, and otherwise names it in the error.
 
-## 21. Build and test scheduling (2026-11-28; steps 1–2 and reuse built, the rest proposed)
-
-**Status:** steps 1 and 2 are built (test groups; workspaces, supersede and joining), and so is
-step 5's exact reuse (2026-12-26). Steps 3, 4 and 6 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
-## 21. Build and test scheduling (2026-11-28; steps 1, 2 and 6 built, the rest proposed)
+## 21. Build and test scheduling (2026-11-28; steps 1, 2 and 6 and reuse built, the rest proposed)
 
 **Status:** steps 1, 2 and 6 are built (test groups; workspaces, supersede and joining; incremental
-builds). Steps 3–5 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
+builds), and so is step 5's exact reuse. Steps 3 and 4 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
 the user's decisions (§21.6). It changes §5.4 (idempotency), §5.6 (one job at a time, later) and
 §6.5 (`check`).
 
@@ -1543,7 +1534,7 @@ boot). Requirements if it goes ahead:
   read before the run, again after it (a change meanwhile means the pass is not remembered), and
   again at the submit. The look after the run can take seconds, so it happens once the job has
   given up its slot; until it is done the pass can't be reused, and an identical check runs.
- Anything unreadable, or an eve build without a revision, means no reuse.
+  Anything unreadable, or an eve build without a revision, means no reuse.
 - *Whole check* means that tests ran in every requested group and none failed. A build-only check
   is never reused. An identical check that does not pass, for any reason, drops the earlier pass.
 - *Same workspace* means any workspace that has already submitted this tree and selection, not
@@ -1580,10 +1571,8 @@ It makes builds faster, not tests: a check that is mostly UI tests gains little.
 
 ### 21.5 Order of work
 
-Steps 1 and 2 and step 5's exact reuse are done. Next: step 3 behind the spike. Steps 4 and 6 only
-if the numbers after steps 1–3 still call for them.
-Steps 1, 2 and 6 are done. Next: step 3 behind the spike. Steps 4 and 5 only if the numbers after
-steps 1–3 still call for them.
+Steps 1, 2 and 6 and step 5's exact reuse are done. Next: step 3 behind the spike. Step 4 only if
+the numbers after steps 1–3 still call for it.
 
 ### 21.6 Decisions (user, 2026-11-28)
 
