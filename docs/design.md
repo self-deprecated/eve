@@ -315,6 +315,14 @@ or signing with only certificate and profile errors. Neither place may show an u
 error, and the bundle must date from this export. The output is read before redaction, which
 rewrites paths. eve then asks Apple once; any trace of the build, or no answer, reconciles after all.
 
+A job's end, its parking (an upload that worked) and its leaving the queue are written until the
+database takes them, 250 ms to 15 s apart: on a full disk the job would otherwise look as if it ran
+forever. Before each try eve reads the stored state, so an end already stored, by whomever, stands and
+is announced once. The job keeps its slot meanwhile: other slots go on, and with none left, jobs stay
+queued. A cancel is recorded the same way, but one that comes after the work is done doesn't change
+the outcome still to be written. A server stop doesn't wait: the job is left for recovery as above, and an
+upload is reconciled.
+
 ### 5.6 Concurrency
 
 `slots` jobs run at once (server.yml, default 2; Quartz has 8 cores and 16 GB). The worker
