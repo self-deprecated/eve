@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -50,6 +51,11 @@ type Queue struct {
 	// slot is free. It runs beside the worker, never beside itself; jobs may start and run
 	// meanwhile, so it must leave their Simulators alone, and return when ctx ends.
 	Maintain func(context.Context)
+	// Prepare readies what the next job will need while the server is idle: after a start, and once
+	// the jobs that ran have ended. It runs beside the worker without the host lock, so jobs and
+	// `eve run` start meanwhile, and it must make way for them itself. It reports whether it is
+	// done; if not, it is called again a minute later.
+	Prepare func(context.Context) bool
 	// Slots is how many jobs run at once (at least one).
 	Slots int
 	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
@@ -63,8 +69,10 @@ type Queue struct {
 	slots    []string // job id in each slot, "" when free
 	phone    phoneUse
 	// sweeping is Maintain, pruning the retention rules (prune.go).
-	sweeping, pruning chore
-	maintainEvery     time.Duration
+	sweeping, pruning, preparing chore
+	maintainEvery                time.Duration
+	prepared                     bool        // Prepare ran, and no job has since; only Run's goroutine uses it
+	again                        atomic.Bool // Prepare was not done
 	// hostUnlock releases the host lock; only Run's goroutine touches it, and hostWaiting.
 	hostUnlock  func()
 	hostWaiting bool           // another process has the host lock, and that is logged
@@ -83,12 +91,13 @@ type chore struct {
 }
 
 // background runs do on its own goroutine, unless c is still running or ended less than every
-// ago. Only Run's goroutine calls it; Run waits for do before it returns.
-func (q *Queue) background(c *chore, every time.Duration, do func()) {
+// ago, and reports whether it did. Only Run's goroutine calls it; Run waits for do before it
+// returns.
+func (q *Queue) background(c *chore, every time.Duration, do func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if c.running || time.Since(c.ended) < every {
-		return
+		return false
 	}
 	c.running = true
 	q.jobs.Go(func() {
@@ -97,6 +106,19 @@ func (q *Queue) background(c *chore, every time.Duration, do func()) {
 		c.running, c.ended = false, time.Now()
 		q.mu.Unlock()
 		q.Kick() // an idle worker gives up the host lock
+	})
+	return true
+}
+
+// prepare starts Prepare if the server is idle and something may have changed since it was done.
+func (q *Queue) prepare(ctx context.Context) {
+	if q.Prepare == nil || q.prepared || q.busy() > 0 || q.maintaining() {
+		return
+	}
+	q.prepared = q.background(&q.preparing, q.maintainEvery, func() {
+		if !q.Prepare(ctx) {
+			q.again.Store(true)
+		}
 	})
 }
 
@@ -230,6 +252,9 @@ func (q *Queue) fill(ctx context.Context) error {
 			q.hostWaiting = errors.Is(err, flock.ErrLocked)
 			return nil
 		}
+		if q.hostWaiting {
+			q.prepared = false // `eve run` ran a job
+		}
 		q.hostUnlock, q.hostWaiting = unlock, false
 	}
 	if q.Maintain != nil {
@@ -243,7 +268,15 @@ func (q *Queue) fill(ctx context.Context) error {
 		if q.free() == 0 {
 			break
 		}
-		q.start(ctx, j)
+		if q.start(ctx, j) {
+			q.prepared = false
+		}
+	}
+	if q.again.Swap(false) {
+		q.prepared = false
+	}
+	if len(queued) == 0 {
+		q.prepare(ctx)
 	}
 	return nil
 }

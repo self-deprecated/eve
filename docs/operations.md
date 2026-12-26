@@ -25,7 +25,11 @@ erases it. `eve simulator list` shows it as `warm(<n> checks)`, with the latest 
 A device that fails any of that, is borrowed or protected, or has served 50 checks is
 **retired** and replaced by a new one; so is the device of a check that failed for a reason
 other than a compile error or failing tests, and one unused for 6 hours (at the once-a-minute
-sweep). A retired device is released and shut down at once, then follows the rest of this
+sweep), except the one kept for the next check.
+
+While idle, the server **prepares** a device if the last check to use one did so within
+`prepareWithin`: it boots or replaces it before a check needs it, on a Mac with at least 6 cores (design §6.5 has the policy).
+`eve simulator list` shows it as `prepared(<n> checks)` until a check takes it, and names it `eve-warm-after-<last job>`. A retired device is released and shut down at once, then follows the rest of this
 lifecycle like any other. A create/registration failure may leave a stopped, unregistered device
 for manual review; Eve never boots it.
 
@@ -93,6 +97,7 @@ simulators:
   shutdownTimeout: 30s     # default; 1s–2m (omitted or 0s uses the default)
   maxLeaseDuration: 1h     # maximum requested time per acquisition/renewal; 0s uses 1h
   deleteAfter: 2h          # default; delete settled, still-stopped devices (passed jobs' at once); 0s keeps them
+  prepareWithin: 24h       # default; keep one device booted this long after the last check; 0s never boots one ahead
   protectedDevices: []     # operator-only indefinite exclusions, independent of agent leases
 ```
 

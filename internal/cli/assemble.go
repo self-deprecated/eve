@@ -99,6 +99,19 @@ func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog
 		}
 	}
 
+	if cfg.Simulators.PrepareFor() > 0 {
+		q.Prepare = func(ctx context.Context) bool {
+			tools := xcode.Tools{Runner: deps.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
+			note, done, err := lifecycle.Prepare(ctx, tools)
+			if err != nil && ctx.Err() == nil {
+				log.Warn("no Simulator prepared for the next check", "err", err)
+			} else if note != "" {
+				log.Info(note)
+			}
+			return done
+		}
+	}
+
 	bridgeTools := xcode.Tools{Runner: deps.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
 	sys.Bridge = &bridge.Manager{
 		DataDir: cfg.DataDir, Settings: cfg.Device.Bridge, Runner: deps.Runner, Log: log,

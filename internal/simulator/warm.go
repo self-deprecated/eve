@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/store"
@@ -17,7 +18,7 @@ import (
 // check's compile. Retired devices follow the per-job lifecycle: shut down, then deleted.
 const (
 	WarmUses = 50            // checks before a warm device is replaced, so drift cannot build up
-	WarmIdle = 6 * time.Hour // unused this long, a warm device is retired
+	WarmIdle = 6 * time.Hour // unused this long, a warm device is retired, but see keep
 )
 
 // Warm returns the booted device for deviceType and runtime, reset for job, and a note saying
@@ -52,7 +53,18 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 		} else if !got {
 			continue // retired meanwhile
 		}
+		if d.Uses == 0 && !d.PreparedAt.IsZero() {
+			return d.UDID, "took the Simulator prepared while eve was idle", nil
+		}
 		return d.UDID, fmt.Sprintf("reset the warm Simulator (check %d on it)", d.Uses+1), nil
+	}
+	// A device being prepared for another kind of check would compete with this one's boot.
+	var stopping sync.WaitGroup
+	defer stopping.Wait() // under the lifecycle lock; it takes less time than a boot
+	for _, d := range ds {
+		if d.Warm != "" && d.Warm != key && m.now().Sub(d.PreparedAt) < bootLimit && !m.inUse(ctx, d, job) {
+			stopping.Go(func() { m.abandon(ctx, tools, d) })
+		}
 	}
 	name := xcode.SimulatorPrefix + "warm-" + job
 	id, err = tools.CreateSimulator(ctx, name, deviceType, runtime)
@@ -100,6 +112,19 @@ func (m *Manager) reuse(ctx context.Context, tools xcode.Tools, d store.Simulato
 		}
 		if actual.Name != d.Name {
 			return errors.New("device renamed")
+		}
+		if !d.PreparedAt.IsZero() {
+			limit := m.bootLeft(d)
+			if actual.State == "Shutdown" { // the build Mac restarted: this boot is a new one
+				limit = bootLimit
+			}
+			if err := tools.AwaitBoot(ctx, d.UDID, limit); err != nil {
+				return err
+			}
+			if d.Uses == 0 {
+				return nil // nothing to reset
+			}
+			actual.State = "Booted"
 		}
 		switch actual.State {
 		case "Booted":
@@ -154,10 +179,12 @@ func (m *Manager) retire(ctx context.Context, tools xcode.Tools, d store.Simulat
 	return true
 }
 
-// sweepWarm retires a warm device nobody has used for WarmIdle, unless its latest check is still
-// unfinished. It reports whether it did.
-func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator) bool {
-	if m.now().Sub(d.UsedAt) < WarmIdle || m.protected(d) {
+// sweepWarm retires a warm device nobody has used for WarmIdle, and one prepared for a check that
+// did not come in time, unless its latest check is still unfinished or it is kept for the next
+// one. It reports whether it did.
+func (m *Manager) sweepWarm(ctx context.Context, tools xcode.Tools, d store.Simulator, all []store.Simulator) bool {
+	due := m.now().Sub(lastTouched(d)) >= WarmIdle || !d.PreparedAt.IsZero() && !m.expected(all)
+	if !due || m.protected(d) || m.keep(ctx, tools, d, all) {
 		return false
 	}
 	return m.retire(ctx, tools, d, "")

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A Simulator ready before the check needs it
+- An idle server boots the Simulator the next check will want, or replaces one used for 50
+  checks, instead of leaving that to the check. It does so only if a check used one within
+  `simulators.prepareWithin` (default 24h; `0s` turns it off), one device at a time, never while a
+  job is queued or running, under memory pressure, on battery or with fewer than 6 cores. A check that arrives meanwhile
+  takes the boot over; any other job stops it.
+- That one device now stays booted for `prepareWithin` after the last check, not 6 h.
+
 ### Queued jobs no longer wait for housekeeping
 - The Simulator sweep and the hourly retention pass run beside the queue instead of in it, so a
   queued job starts at once rather than after them (up to a minute when `simctl` hung). A check
