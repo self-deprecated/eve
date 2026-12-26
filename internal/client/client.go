@@ -164,16 +164,17 @@ func (c *Client) Version(ctx context.Context) (api.VersionInfo, error) {
 	return v, err
 }
 
-// CheckServer fails when the server is older than this client needs (api.APILevel).
-func (c *Client) CheckServer(ctx context.Context) error {
+// CheckServer returns the server's version, or fails when the server is older than this client
+// needs (api.APILevel).
+func (c *Client) CheckServer(ctx context.Context) (api.VersionInfo, error) {
 	v, err := c.Version(ctx)
 	if err != nil {
-		return err
+		return v, err
 	}
 	if v.API < api.APILevel {
-		return fmt.Errorf("the eve server at %s is older than this client (API level %d, needs %d): update it (on the build Mac)", c.BaseURL, v.API, api.APILevel)
+		return v, fmt.Errorf("the eve server at %s is older than this client (API level %d, needs %d): update it (on the build Mac)", c.BaseURL, v.API, api.APILevel)
 	}
-	return nil
+	return v, nil
 }
 
 // HasSource reports whether the server already has an upload with this digest.
@@ -196,7 +197,17 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 
 // PutSource uploads a packed source archive.
 func (c *Client) PutSource(ctx context.Context, sha string, r io.Reader, size int64) error {
-	req, err := http.NewRequestWithContext(ctx, "PUT", c.BaseURL+"/v1/sources/"+sha, r)
+	return c.sendZstd(ctx, "PUT", "/v1/sources/"+sha, r, size)
+}
+
+// PostDelta has the server make the source sha out of the source base, which it already has, and
+// a delta (source.PackDelta).
+func (c *Client) PostDelta(ctx context.Context, sha, base string, r io.Reader, size int64) error {
+	return c.sendZstd(ctx, "POST", "/v1/sources/"+sha+"/delta?base="+base, r, size)
+}
+
+func (c *Client) sendZstd(ctx context.Context, method, path string, r io.Reader, size int64) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, r)
 	if err != nil {
 		return err
 	}

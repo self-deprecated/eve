@@ -341,6 +341,24 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
   `node_modules/`, `.env*`, `*.p8`, `*.p12`, `*.mobileprovision`, `*.pem`, `*.key`), as
   `tar.zst`, sends `HEAD /v1/sources/<sha256>`, and `PUT`s only if the server lacks it.
   Provenance (commit, dirty flag, branch) travels with the job. This replaces Driver's `sync.sh`.
+- **Only changes travel after the first upload.** The client remembers what the last archive the
+  server accepted from this checkout held (`~/.local/state/eve/uploads/`: path, mode, size, SHA-256
+  and symlink target of every entry). It still reads, hashes and packs the whole tree every time,
+  then sends a *delta*: an archive of the entries that are new or differ, plus a marker for each
+  one that is gone. The server merges it into the stored base and compresses the result again
+  exactly as the client did, so the rebuilt archive must hash to the very digest a full upload
+  would have. One check thus covers every path, mode and byte, and joining (§5.4), retention and
+  extraction see no difference. The client sends the whole archive instead when it has no usable
+  record, the server doesn't offer the same delta format (`sourceDelta` in `/v1/version`; not an
+  API level, because nothing depends on it), the delta is over half the archive's size, or the
+  server refuses it for any reason (base pruned, digest differs, too busy). A delta whose
+  connection breaks is retried once.
+- A delta and its base are hostile input like any upload: the merge applies extraction's path,
+  type, symlink, secret and size rules, caps both decompressed streams, streams file content, and
+  publishes nothing unless the digest matches. At most two rebuilds run at once.
+- The digest depends on the compressor's exact output, so an eve built with another version of it
+  may never match: each upload then costs a wasted delta. `TestPackGolden` fails when the bytes
+  change; bump `api.SourceDelta` then.
 - Before uploading anything, the client runs the **source check** (§6.7.1) and refuses with exit
   76 if the tree looks like an incomplete `.gitignore`.
 - **Extraction is hostile-input safe:** reject absolute paths, `..`, device files and symlinks that
@@ -801,6 +819,7 @@ eve version
 | Method | Path | Notes |
 |---|---|---|
 | `HEAD` / `PUT` | `/v1/sources/{sha256}` | 200/404; `PUT` body `application/zstd`, digest verified |
+| `POST` | `/v1/sources/{sha256}/delta?base={sha256}` | makes the source from a stored one and a delta (§6.1); 404 `unknown_base`, 422 `bad_delta` without a reason (it is in the server log); offered when `/v1/version` has `sourceDelta` |
 | `POST` | `/v1/jobs` | `{app, verb, source:{sha256\|path}, options, notifyUrls[], idempotencyKey}` → `201 {id}` (or `200` for an existing job) |
 | `GET` | `/v1/jobs` | filters `app`, `state`, `limit` |
 | `GET` | `/v1/jobs/{id}` | result document |
@@ -893,7 +912,10 @@ Stated plainly, as slipway does:
   accepts inbound webhooks.
 - Secrets are read on the server, written only to the job's 0600 `secrets.xcconfig`, redacted from
   stored and served logs, results and artifacts, and never returned by the API.
-- Uploaded archives are treated as hostile input during extraction (§6.1).
+- Uploaded archives are treated as hostile input during extraction (§6.1), and so are deltas and
+  their bases. A token can name a base it never uploaded, if it knows the digest, and learns
+  whether a guessed tree equals the result. That is less than it can do already: job results show
+  source digests to every token, and any token can run a job on any stored source.
 - **The Spaceship cookie `eve apple login` caches is a full Apple account session** on that client
   machine (§20): whoever can read `~/.config/eve/apple/` can act as the user on the developer
   portal and App Store Connect until Apple expires it. It is kept 0600 in a 0700 directory and

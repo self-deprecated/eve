@@ -112,6 +112,11 @@ func ExitCode(s State) int {
 // 3: check test groups (options.tests), workspaces, supersede and joining a running check.
 const APILevel = 3
 
+// SourceDelta is the format of source deltas (docs/design.md §6.1): the delta itself and the exact
+// bytes of the archive rebuilt from it. A client sends deltas only to a server that reports the
+// same number, and whole archives otherwise, so it can change without a new APILevel.
+const SourceDelta = 1
+
 // Bridge is GET, POST and DELETE /v1/bridge: the travel bridge that reaches the phone over
 // Tailscale while it is on another network (docs/design.md §6.4.1).
 type Bridge struct {
@@ -136,6 +141,8 @@ type BridgeRequest struct {
 type VersionInfo struct {
 	Version string `json:"version"`
 	API     int    `json:"api"`
+	// SourceDelta is the delta format the server rebuilds archives from; 0 means none.
+	SourceDelta int `json:"sourceDelta,omitempty"`
 }
 
 // Result is the document an agent reads when it is woken (docs/design.md §5.3). Keep it small:

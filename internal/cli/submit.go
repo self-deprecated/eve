@@ -115,24 +115,28 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 		return &ExitError{Code: api.ExitUsage, Err: err}
 	}
 	req.App = pick(f.app, repo.App)
-	if err := c.CheckServer(ctx); err != nil {
+	server, err := c.CheckServer(ctx)
+	if err != nil {
 		return &ExitError{Code: api.ExitUnavailable, Err: fmt.Errorf("%w; nothing was uploaded", err)}
 	}
 	if err := checkVerb(ctx, c, req.App, verb); err != nil {
 		return err
 	}
+	workspace, label, err := client.Workspace(root)
+	if err != nil {
+		return fmt.Errorf("identifying this checkout: %w", err)
+	}
 	if f.path != "" {
 		req.Source = api.JobSource{Path: root}
 	} else {
-		src, err := upload(ctx, env, c, root, repo, req.App, f.acceptSource)
+		last := lastUpload{path: manifestPath(c.BaseURL, workspace), deltas: server.SourceDelta == api.SourceDelta}
+		src, err := upload(ctx, env, c, root, repo, req.App, f.acceptSource, last)
 		if err != nil {
 			return err
 		}
 		req.Source = src
 	}
-	if req.Source.Workspace, req.Source.WorkspaceLabel, err = client.Workspace(root); err != nil {
-		return fmt.Errorf("identifying this checkout: %w", err)
-	}
+	req.Source.Workspace, req.Source.WorkspaceLabel = workspace, label
 
 	// Known before the server answers: if the response is lost, the same key returns the same job.
 	_, _ = fmt.Fprintf(env.Err, "eve: submitting %s for %s (idempotency key %s; if this command dies, rerun it with --idempotency-key %s)\n",
@@ -230,7 +234,7 @@ func checkVerb(ctx context.Context, c *client.Client, app string, verb api.Verb)
 }
 
 // upload lists, size-checks, packs and uploads the tree; it returns the job's source.
-func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string) (api.JobSource, error) {
+func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string, last lastUpload) (api.JobSource, error) {
 	list, err := source.List(root, repo.Ignore)
 	if err != nil {
 		return api.JobSource{}, err
@@ -240,14 +244,14 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	}
 	in := sizeguard.SourceInput{Files: sourceFiles(list.Files), Excluded: sourceFiles(list.Excluded)}
 	in.Stats = sizeguard.SourceStatsOf(in.Files)
-	last, err := c.SourceStats(ctx, app)
+	accepted, err := c.SourceStats(ctx, app)
 	if err != nil {
 		return api.JobSource{}, err
 	}
 	// The server owns the thresholds; the client uses the defaults merged with nothing, which is
 	// what every app runs with unless server.yml overrides them (the server re-checks nothing
 	// here: the point is to stop before uploading).
-	verdict := sizeguard.CheckSource(in, last, config.DefaultSizeGuard().Source)
+	verdict := sizeguard.CheckSource(in, accepted, config.DefaultSizeGuard().Source)
 	if verdict.Tripped && strings.TrimSpace(accept) == "" {
 		_, _ = fmt.Fprint(env.Err, verdict.Render())
 		_, _ = fmt.Fprintln(env.Err, "Nothing was uploaded.")
@@ -268,7 +272,7 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	if err != nil {
 		return api.JobSource{}, err
 	}
-	if !have {
+	if !have && !last.sendDelta(ctx, env, c, root, info) {
 		if _, err := tmp.Seek(0, 0); err != nil {
 			return api.JobSource{}, err
 		}
@@ -278,6 +282,9 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 		if err := c.PutSource(ctx, info.SHA256, tmp, info.Bytes); err != nil {
 			return api.JobSource{}, err
 		}
+	}
+	if err := (source.Manifest{SHA256: info.SHA256, Entries: info.Entries}).Save(last.path); err != nil {
+		_, _ = fmt.Fprintln(env.Err, "eve: could not record this upload, so the next one will be a full one:", err)
 	}
 	src := api.JobSource{SHA256: info.SHA256, Stats: info.Stats, AcceptedSize: accept}
 	if commit, branch, dirty, ok := source.GitInfo(root); ok {

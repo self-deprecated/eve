@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -60,28 +61,77 @@ func (s Store) Has(sha string) bool {
 
 // Put stores the archive read from r under sha. The bytes go to a temporary file first and are
 // renamed into place only when their SHA-256 matches, so readers never see a partial archive.
-func (s Store) Put(sha string, r io.Reader) (err error) {
-	if !ValidSHA256(sha) {
-		return fmt.Errorf("%w: %q is not a SHA-256 digest", ErrBadDigest, sha)
-	}
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+func (s Store) Put(sha string, r io.Reader) error {
+	return s.publish(sha, func(w io.Writer) error {
+		_, err := io.Copy(w, r)
 		return err
-	}
-	tmp, err := os.CreateTemp(s.Dir, tempPrefix+"*")
+	})
+}
+
+// rebuildSlots bounds how many archives are rebuilt at once: each takes a core for as long as
+// compressing the whole tree does, on a machine that is also running builds.
+var rebuildSlots = make(chan struct{}, 2)
+
+// rebuildWait is how long Rebuild waits for a slot; after that a whole upload is the better way.
+var rebuildWait = 15 * time.Second // a variable so tests can lower it
+
+// ErrBusy means too many archives are being rebuilt already.
+var ErrBusy = errors.New("too many rebuilds at once")
+
+// Rebuild stores under sha the archive that delta (see PackDelta) makes of the stored archive
+// base. Like Put it publishes nothing unless the bytes hash to sha, so the result is exactly the
+// archive a full upload would have sent. maxBytes caps it, compressed.
+func (s Store) Rebuild(ctx context.Context, sha, base string, delta io.Reader, maxBytes int64) error {
+	// Received in full before taking a slot, so a slow upload doesn't hold one.
+	spool, err := s.temp()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
+	defer discard(spool)
+	if _, err := io.Copy(spool, delta); err != nil {
 		return err
 	}
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	select {
+	case rebuildSlots <- struct{}{}:
+		defer func() { <-rebuildSlots }()
+	case <-time.After(rebuildWait):
+		return ErrBusy
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if s.Has(sha) {
+		return nil // rebuilt while this one waited: a client retrying after a lost answer
+	}
+	old, err := s.Open(base) // once open, pruning it does no harm
+	if err != nil {
+		return err
+	}
+	defer func() { _ = old.Close() }()
+	return s.publish(sha, func(w io.Writer) error {
+		return applyDelta(old, spool, &limitWriter{w: w, left: maxBytes}, Limits{})
+	})
+}
+
+// publish stores what write produces under sha, if that is its digest.
+func (s Store) publish(sha string, write func(io.Writer) error) error {
+	if !ValidSHA256(sha) {
+		return fmt.Errorf("%w: %q is not a SHA-256 digest", ErrBadDigest, sha)
+	}
+	tmp, err := s.temp()
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			discard(tmp)
+		}
+	}()
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), r); err != nil {
+	if err := write(io.MultiWriter(tmp, h)); err != nil {
 		return err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != sha {
@@ -93,7 +143,24 @@ func (s Store) Put(sha string, r io.Reader) (err error) {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.Path(sha))
+	if err := os.Rename(tmp.Name(), s.Path(sha)); err != nil {
+		return err
+	}
+	published = true
+	return nil
+}
+
+// temp creates a private temporary file in the store; Prune removes one a crash left behind.
+func (s Store) temp() (*os.File, error) {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	return os.CreateTemp(s.Dir, tempPrefix+"*") // 0600
+}
+
+func discard(f *os.File) {
+	_ = f.Close()
+	_ = os.Remove(f.Name())
 }
 
 // Open opens the stored archive for sha.

@@ -48,19 +48,8 @@ const keepCollected = 7 * 24 * time.Hour
 
 var maxCollected = 500 // a variable so tests can lower it
 
-// Default is $EVE_STATE_DIR/jobs.json, else $XDG_STATE_HOME/eve/jobs.json, else
-// ~/.local/state/eve/jobs.json.
-func Default() Ledger {
-	dir := os.Getenv("EVE_STATE_DIR")
-	if dir == "" {
-		if x := os.Getenv("XDG_STATE_HOME"); x != "" {
-			dir = filepath.Join(x, "eve")
-		} else {
-			dir = config.ExpandHome("~/.local/state/eve")
-		}
-	}
-	return Ledger{Path: filepath.Join(dir, "jobs.json")}
-}
+// Default is jobs.json in config.StateDir.
+func Default() Ledger { return Ledger{Path: filepath.Join(config.StateDir(), "jobs.json")} }
 
 func (l Ledger) now() time.Time {
 	if l.Now != nil {
