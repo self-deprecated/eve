@@ -26,6 +26,10 @@ of changes"). When it can't (the server is older, or removed the previous upload
 unused), or when over an eighth of the upload changed, it sends the whole tree again by itself. Deleting `~/.local/state/eve/uploads/` is always
 safe.
 
+An upload that breaks off or gets stuck is sent again by itself, up to three times; stderr says
+why and how much is sent again. A slow one is left alone, however long it takes, but a submit gives
+up after losing 6 minutes without progress.
+
 ## Exit codes
 
 For `eve wait`, `submit --wait` and `run`:
