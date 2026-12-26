@@ -21,7 +21,7 @@ func TestOnlyChecksWithoutTestsPickAnArchitecture(t *testing.T) {
 		if got, _ := st.Get(context.Background(), j.ID); got.State != api.StateSucceeded {
 			t.Fatalf("%q: %s %+v", yml, got.State, got.Result.Failure)
 		}
-		c, err := f.Find("/usr/bin/xcodebuild")
+		c, err := f.Find(" -scheme ") // the build, not xcodebuild -version
 		if err != nil {
 			t.Fatal(err)
 		}
