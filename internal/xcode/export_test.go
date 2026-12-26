@@ -42,8 +42,9 @@ func TestExportNeverUploaded(t *testing.T) {
 		"no-accounts": false, // signing, but an account problem as well
 	} {
 		dir := filepath.Join("testdata", "exports", name)
+		started := time.Now().Add(-time.Second) // an export runs for a while before it writes its log
 		console := stage(t, read(t, dir, "console.log"), read(t, dir, "IDEDistribution.verbose.log"))
-		if got := ExportNeverUploaded(console, time.Now()); got != want {
+		if got := ExportNeverUploaded(console, started); got != want {
 			t.Errorf("%s: %v, want %v", name, got, want)
 		}
 	}
@@ -62,8 +63,9 @@ func TestExportNeverUploadedOnRealLogs(t *testing.T) {
 			continue
 		}
 		seen++
+		started := time.Now().Add(-time.Second)
 		console := stage(t, []byte("Created bundle at path \"x.xcdistributionlogs\".\n** EXPORT FAILED **\n"), log)
-		if got := ExportNeverUploaded(console, time.Now()); got != proven[name] {
+		if got := ExportNeverUploaded(console, started); got != proven[name] {
 			t.Errorf("%s: %v, want %v", name, got, proven[name])
 		}
 	}
@@ -73,6 +75,7 @@ func TestExportNeverUploadedOnRealLogs(t *testing.T) {
 }
 
 func TestExportNeverUploadedNeedsEveryProof(t *testing.T) {
+	started := time.Now().Add(-time.Second)
 	dir := filepath.Join("testdata", "exports", "no-profiles")
 	console, log := string(read(t, dir, "console.log")), string(read(t, dir, "IDEDistribution.verbose.log"))
 	const domain = "IDEProfileLocatorErrorDomain Code=1"
@@ -94,11 +97,11 @@ func TestExportNeverUploadedNeedsEveryProof(t *testing.T) {
 		if c[0] == console && c[1] == log {
 			t.Fatalf("%s: the case changes nothing", name)
 		}
-		if ExportNeverUploaded(stage(t, []byte(c[0]), []byte(c[1])), time.Now()) {
+		if ExportNeverUploaded(stage(t, []byte(c[0]), []byte(c[1])), started) {
 			t.Errorf("%s: counted as proof", name)
 		}
 	}
-	if !ExportNeverUploaded(stage(t, []byte(console), []byte(log)), time.Now()) {
+	if !ExportNeverUploaded(stage(t, []byte(console), []byte(log)), started) {
 		t.Error("the untouched log must be proof")
 	}
 	if ExportNeverUploaded([]byte(console), time.Now()) {
