@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,27 +28,102 @@ type tree struct {
 	entries map[string]entry
 }
 
+// scan reads the directories of one level at a time, all at once.
 func scan(root string) (tree, error) {
 	t := tree{root: root, entries: map[string]entry{}}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		e := entry{mode: fi.Mode(), size: fi.Size(), mtime: fi.ModTime(), names: hardLinks(fi)}
-		if e.mode&fs.ModeSymlink != 0 {
-			if e.link, err = os.Readlink(p); err != nil {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return t, err
+	}
+	t.entries["."] = entryOf(fi)
+	if !fi.IsDir() {
+		return t, nil
+	}
+	var mu sync.Mutex
+	for level := []string{"."}; len(level) > 0; {
+		var next []string
+		err := each(level, func(dir string) error {
+			list, err := os.ReadDir(filepath.Join(root, dir))
+			if err != nil {
 				return err
 			}
+			found := make([]entry, len(list))
+			for i, d := range list {
+				fi, err := d.Info()
+				if err != nil {
+					return err
+				}
+				found[i] = entryOf(fi)
+				if fi.Mode()&fs.ModeSymlink != 0 {
+					if found[i].link, err = os.Readlink(filepath.Join(root, dir, d.Name())); err != nil {
+						return err
+					}
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i, d := range list {
+				rel := filepath.Join(dir, d.Name())
+				t.entries[rel] = found[i]
+				if found[i].mode.IsDir() {
+					next = append(next, rel)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return t, err
 		}
-		rel, err := filepath.Rel(root, p)
-		t.entries[rel] = e
+		level = next
+	}
+	return t, nil
+}
+
+func entryOf(fi fs.FileInfo) entry {
+	return entry{mode: fi.Mode(), size: fi.Size(), mtime: fi.ModTime(), names: hardLinks(fi)}
+}
+
+// each calls f for every path, several at once, and returns one of the errors. There are more
+// workers than CPUs because they mostly wait for the disk.
+func each(paths []string, f func(string) error) error {
+	var (
+		wg    sync.WaitGroup
+		next  atomic.Int64
+		first = make(chan error, 1)
+	)
+	for range min(workers(), len(paths)) {
+		wg.Go(func() {
+			for i := next.Add(1) - 1; i < int64(len(paths)); i = next.Add(1) - 1 {
+				if err := f(paths[i]); err != nil {
+					select {
+					case first <- err:
+					default:
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	select {
+	case err := <-first:
 		return err
-	})
-	return t, err
+	default:
+		return nil
+	}
+}
+
+func workers() int { return max(4*runtime.GOMAXPROCS(0), 8) }
+
+// paths lists the entries that are of a kind, neighbours together, as they are on the disk.
+func (t tree) paths(is func(fs.FileMode) bool) []string {
+	var l []string
+	for rel, e := range t.entries {
+		if is(e.mode) {
+			l = append(l, rel)
+		}
+	}
+	slices.Sort(l)
+	return l
 }
 
 // seconds is t in Unix seconds, rounded up.
@@ -137,54 +214,35 @@ func (t tree) sameLinks(o tree) bool {
 // one stamp. Directories always get stamp: writing to a file in one leaves its time alone, so that
 // says nothing about what is in it. It returns how many files got stamp.
 func setTimes(cur, prev tree, stamp time.Time) (changed int, err error) {
-	var (
-		mu    sync.Mutex
-		wg    sync.WaitGroup
-		files = make(chan string)
-	)
-	for range max(runtime.GOMAXPROCS(0), 2) {
-		wg.Go(func() {
-			for rel := range files {
-				e := cur.entries[rel]
-				path := filepath.Join(cur.root, rel)
-				at, same := stamp, false
-				if old, ok := prev.entries[rel]; ok && old.mode == e.mode && old.size == e.size &&
-					sameBytes(path, filepath.Join(prev.root, rel), e, old) {
-					at, same = old.mtime, true
-				}
-				var ferr error
-				if e.names > 1 {
-					// The file's other names (pnpm's store, another slot's tree) share its time.
-					ferr = ownCopy(path, e.mode)
-				}
-				if ferr == nil {
-					ferr = os.Chtimes(path, at, at)
-				}
-				mu.Lock()
-				if ferr != nil && err == nil {
-					err = ferr
-				}
-				if !same {
-					changed++
-				}
-				mu.Unlock()
+	var different atomic.Int64
+	err = each(cur.paths(fs.FileMode.IsRegular), func(rel string) error {
+		e := cur.entries[rel]
+		path := filepath.Join(cur.root, rel)
+		at := stamp
+		if old, ok := prev.entries[rel]; ok && old.mode == e.mode && old.size == e.size &&
+			sameBytes(path, filepath.Join(prev.root, rel), e, old) {
+			at = old.mtime
+		} else {
+			different.Add(1)
+		}
+		if e.names > 1 {
+			// The file's other names (pnpm's store, another slot's tree) share its time.
+			if err := ownCopy(path, e.mode); err != nil {
+				return err
 			}
+		}
+		return os.Chtimes(path, at, at)
+	})
+	if err == nil { // after ownCopy, which changes them
+		err = each(cur.paths(fs.FileMode.IsDir), func(rel string) error {
+			return os.Chtimes(filepath.Join(cur.root, rel), stamp, stamp)
 		})
 	}
-	for rel, e := range cur.entries {
-		if e.mode.IsRegular() {
-			files <- rel
-		}
-	}
-	close(files)
-	wg.Wait()
-	for rel, e := range cur.entries { // after ownCopy, which changes them
-		if e.mode.IsDir() && err == nil {
-			err = os.Chtimes(filepath.Join(cur.root, rel), stamp, stamp)
-		}
-	}
-	return changed, err
+	return int(different.Load()), err
 }
+
+// buffers are for sameBytes: most files are far smaller than one.
+var buffers = sync.Pool{New: func() any { return new([2][64 << 10]byte) }}
 
 // sameBytes reports whether two files of the same size, listed as a and b, have the same
 // contents and did not change while they were read. Whatever goes wrong means no.
@@ -199,18 +257,24 @@ func sameBytes(pathA, pathB string, a, b entry) bool {
 		return false
 	}
 	defer func() { _ = fb.Close() }()
-	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
-	for {
-		n, errA := io.ReadFull(fa, bufA)
-		m, errB := io.ReadFull(fb, bufB)
-		if n != m || !bytes.Equal(bufA[:n], bufB[:m]) {
+	buf := buffers.Get().(*[2][64 << 10]byte)
+	defer buffers.Put(buf)
+	for left := a.size; left > 0; {
+		n := min(left, int64(len(buf[0])))
+		bufA, bufB := buf[0][:n], buf[1][:n]
+		if _, err := io.ReadFull(fa, bufA); err != nil {
 			return false
 		}
-		if errA != nil || errB != nil {
-			ended := func(err error) bool { return err == io.EOF || err == io.ErrUnexpectedEOF }
-			return ended(errA) && ended(errB) && unchanged(fa, a) && unchanged(fb, b)
+		if _, err := io.ReadFull(fb, bufB); err != nil {
+			return false
 		}
+		if !bytes.Equal(bufA, bufB) {
+			return false
+		}
+		left -= n
 	}
+	// That was all of both only if neither has another size now.
+	return a.size == b.size && unchanged(fa, a) && unchanged(fb, b)
 }
 
 func unchanged(f *os.File, e entry) bool {

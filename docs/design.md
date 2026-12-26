@@ -366,8 +366,9 @@ source directory beside it, `<verb>.work/src`, a real one: a symlink to a direct
 not help. The rule that keeps this from ever building old code: *a path never has the same time
 with other contents.* Xcode would take such a file for unchanged and pass a check of the old code.
 
-1. Each job gets a new tree there; the last one is moved aside, only to compare with. Nothing is
-   synced in place, so a deleted file, or one no longer generated, cannot survive.
+1. Each job gets a new tree there; the last one is moved aside, only to compare with, and removed
+   while Xcode builds: until then both need room. Nothing is synced in place, so a deleted file,
+   or one no longer generated, cannot survive.
 2. After XcodeGen and `pre`, just before xcodebuild, a regular file gets the last tree's time if
    path, mode and every byte are the same. All others, and all directories, get a time newer than
    any the derived data has seen, also after the clock was set back. The client's times are never
