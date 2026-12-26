@@ -27,7 +27,7 @@ type writer struct {
 	mu     sync.Mutex
 	r      *Redactor
 	w      io.Writer
-	buf    []byte // the pending, incomplete line
+	buf    []byte // the pending, incomplete line; no newline in it between writes
 	out    []byte // reused output buffer
 	st     state
 	err    error // sticky error from w
@@ -44,9 +44,11 @@ func (w *writer) Write(p []byte) (int, error) {
 		return 0, w.err
 	}
 	w.buf = append(w.buf, p...)
-	if i := bytes.LastIndexByte(w.buf, '\n'); i >= 0 {
-		w.emit(w.buf[:i+1])
-		w.buf = append(w.buf[:0], w.buf[i+1:]...)
+	// What was pending holds no newline, so only p is searched.
+	if i := bytes.LastIndexByte(p, '\n'); i >= 0 {
+		end := len(w.buf) - len(p) + i + 1
+		w.emit(w.buf[:end])
+		w.buf = append(w.buf[:0], w.buf[end:]...)
 	} else if len(w.buf) > maxLine {
 		cut := w.r.safeCut(w.buf, len(w.buf)-w.r.overlap())
 		w.emit(w.buf[:cut])
