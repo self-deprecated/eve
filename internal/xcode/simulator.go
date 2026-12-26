@@ -100,11 +100,13 @@ type SimDeviceType struct {
 
 // SimRuntime is an installed Simulator runtime.
 type SimRuntime struct {
-	Identifier  string          `json:"identifier"`
-	Platform    string          `json:"platform"`
-	Version     string          `json:"version"`
-	IsAvailable bool            `json:"isAvailable"`
-	DeviceTypes []SimDeviceType `json:"supportedDeviceTypes"`
+	Identifier string `json:"identifier"`
+	Platform   string `json:"platform"`
+	Version    string `json:"version"`
+	// BuildVersion tells two builds of one version apart (betas); Identifier does not.
+	BuildVersion string          `json:"buildversion"`
+	IsAvailable  bool            `json:"isAvailable"`
+	DeviceTypes  []SimDeviceType `json:"supportedDeviceTypes"`
 }
 
 // PickSimulator chooses the newest available iOS runtime and an iPhone it supports: the device
