@@ -541,6 +541,113 @@ func TestPlanString(t *testing.T) {
 
 func lockNow(f *os.File) error { return flock.Lock(f, false) }
 
+func TestSameBytes(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	list := func(p string) entry {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entryOf(fi)
+	}
+	for _, size := range []int{0, 1, 64<<10 - 1, 64 << 10, 64<<10 + 1, 200_000} {
+		body := strings.Repeat("x", size)
+		mustWrite(t, a, body)
+		mustWrite(t, b, body)
+		ea, eb := list(a), list(b)
+		if !sameBytes(a, b, ea, eb) {
+			t.Errorf("%d equal bytes count as different", size)
+		}
+		mustWrite(t, b, body+"y")
+		if sameBytes(a, b, ea, eb) || sameBytes(b, a, eb, ea) || sameBytes(a, b, ea, list(b)) {
+			t.Errorf("a file that grew past %d bytes counts as the same", size)
+		}
+		for _, at := range []int{0, size / 2, size - 1} {
+			if size == 0 {
+				break
+			}
+			other := []byte(body)
+			other[at] = 'y'
+			mustWrite(t, b, string(other))
+			if sameBytes(a, b, ea, list(b)) {
+				t.Errorf("a difference in byte %d of %d is missed", at, size)
+			}
+			mustWrite(t, b, body[:at])
+			if sameBytes(a, b, ea, eb) {
+				t.Errorf("a file cut from %d to %d bytes counts as the same", size, at)
+			}
+		}
+	}
+	if sameBytes(a, filepath.Join(dir, "none"), list(a), list(a)) {
+		t.Error("a missing file counts as the same")
+	}
+}
+
+func TestScanSeesWhatAWalkSees(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "src")
+	files := map[string]string{"top": "1", "empty/x/link": "->../../d0", "out": "->/etc"}
+	for i := range 200 {
+		files[fmt.Sprintf("d%d/e%d/f%d", i%7, i%31, i)] = fmt.Sprint(i)
+	}
+	put(t, root, files, start)
+	if err := os.MkdirAll(filepath.Join(root, "bare/dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]entry{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		e := entryOf(fi)
+		if e.mode&fs.ModeSymlink != 0 {
+			e.link, err = os.Readlink(p)
+		}
+		rel, _ := filepath.Rel(root, p)
+		want[rel] = e
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := scan(root)
+	if err != nil || !maps.Equal(got.entries, want) {
+		t.Fatalf("scan found %d entries, a walk %d: %v", len(got.entries), len(want), err)
+	}
+	if _, err := scan(filepath.Join(root, "none")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing tree gives %v", err)
+	}
+	if os.Getuid() != 0 {
+		shut := filepath.Join(root, "bare")
+		_ = os.Chmod(shut, 0)
+		defer func() { _ = os.Chmod(shut, 0o755) }()
+		if _, err := scan(root); err == nil {
+			t.Error("an unreadable directory is passed over")
+		}
+	}
+}
+
+// The last tree goes while Xcode builds. A crash meanwhile leaves some of it behind.
+func TestWhatIsLeftOfAnOlderTreeIsNotUsed(t *testing.T) {
+	derived := filepath.Join(t.TempDir(), "check")
+	files := abc()
+	job(t, derived, files, "x", start)
+	job(t, derived, files, "x", start)
+	prev := filepath.Join(derived+WorkExt, "prev")
+	if _, err := os.Lstat(prev); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the older tree outlived its job: %v", err)
+	}
+	put(t, prev, map[string]string{"App/a.swift": "AAAA", "App/gone.swift": "gone"}, start)
+	files["App/a.swift"] = "AAAA" // what the leftover has, but not the last build
+	if p, read := job(t, derived, files, "x", start); !p.Incremental || p.Changed != 1 || read != 1 {
+		t.Fatalf("after a crash: %+v, read %d", p, read)
+	}
+}
+
 func TestLookPrefersWhatSavesMost(t *testing.T) {
 	dir := t.TempDir()
 	build := func(name, checkout string, now time.Time) string {

@@ -99,6 +99,9 @@
   failed incremental build is repeated without the last builds' output unless its errors are all in
   changed files. Events and an `incremental` note in the result say what happened.
 - `incremental: false` in server.yml, for all apps or for one, turns it off.
+- Before each build eve compares the new source with the last one, byte for byte. That is 2-3 times
+  faster for apps with tens of thousands of files (`node_modules`, `Pods`), and the last source is
+  removed while Xcode builds instead of before.
 - A job no longer builds in its slot's derived data, but in whichever of the app's free ones was last
   built from the same checkout, or else last built. No job waits for it.
 - Checkouts of one app that take turns each keep their derived data: up to `derivedDirs` (server.yml,
