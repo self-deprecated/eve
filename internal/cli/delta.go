@@ -51,7 +51,7 @@ func loadLastUpload(server, workspace string, v api.VersionInfo) *lastUpload {
 // sendDelta uploads only what changed since the last upload. It reports whether the server now has
 // the archive; when it doesn't, for whatever reason, the caller sends it whole, and any error that
 // matters comes up again there. Before that it has sent at most deltaBudget.
-func (l *lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, root string, info source.PackInfo) bool {
+func (l *lastUpload) sendDelta(ctx context.Context, env *Env, up *client.Upload, root string, info source.PackInfo) bool {
 	if !l.send || l.base.SHA256 == info.SHA256 {
 		return false
 	}
@@ -73,7 +73,7 @@ func (l *lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, 
 		_, _ = fmt.Fprintf(env.Err, "uploading %s of changes (%d files, %s in all)\n", sizeguard.FormatBytes(size), info.Stats.Files, sizeguard.FormatBytes(info.Bytes))
 	}
 	for tries := int64(1); tries <= 2 && tries*size <= budget; tries++ {
-		err := postDelta(ctx, c, info.SHA256, base.SHA256, tmp, size)
+		err := up.Delta(ctx, base.SHA256, tmp, size)
 		if err == nil {
 			return true
 		}
@@ -86,26 +86,23 @@ func (l *lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, 
 			}
 			return false
 		}
+		stalled := errors.Is(err, client.ErrStalled)
 		if ctx.Err() == nil {
 			_, _ = fmt.Fprintf(env.Err, "eve: sending the changes broke off (%v)\n", cause(err))
 		}
 		// The connection broke, perhaps after the server had everything. On a link that drops, a
 		// second small upload is a better bet than the whole archive.
-		have, err := c.HasSource(ctx, info.SHA256)
+		have, err := up.Has(ctx)
 		if err != nil || have {
 			return have
+		}
+		if stalled {
+			break // it had its time
 		}
 	}
 	// Recorded only once the whole archive got through: then the link was not to blame.
 	l.base.Refused = time.Now()
 	return false
-}
-
-// postDelta allows for a link of 64 kbit/s and two minutes of rebuilding.
-func postDelta(ctx context.Context, c *client.Client, sha, base string, delta io.ReaderAt, size int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(size/8000)*time.Second)
-	defer cancel()
-	return c.PostDelta(ctx, sha, base, io.NewSectionReader(delta, 0, size), size)
 }
 
 // deltaBudget is how many bytes of deltas may be sent, all attempts together, in place of an

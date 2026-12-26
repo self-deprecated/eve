@@ -15,17 +15,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 )
 
-// Client is an authenticated API client. An upload must not run alongside other calls.
+// Client is an authenticated API client.
 type Client struct {
 	BaseURL string
 	Token   string
 	HTTP    *http.Client
+
+	fresh atomic.Pointer[http.Client] // replaces HTTP after an upload got stuck
 }
 
 // LocalServer is the server's default loopback address on the build host.
@@ -74,6 +77,13 @@ func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 0}}
 }
 
+func (c *Client) http() *http.Client {
+	if h := c.fresh.Load(); h != nil {
+		return h
+	}
+	return c.HTTP
+}
+
 // APIError is a non-2xx response.
 type APIError struct {
 	Status int
@@ -105,7 +115,7 @@ func (c *Client) req(ctx context.Context, method, path string, body io.Reader, c
 	if contentType != "" {
 		r.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -196,139 +206,6 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 		return false, nil
 	}
 	return false, &APIError{Status: resp.StatusCode, Msg: "checking source"}
-}
-
-var ( // variables so tests can lower them
-	// uploadStall is how long an upload may go without the network taking another byte. There is no
-	// limit on the whole: a first upload on a slow link takes as long as it takes. The kernel takes
-	// bytes in bursts (up to a third of a 4 MB send buffer), so this has to be generous.
-	uploadStall = 90 * time.Second
-	// answerStall is the same after the last byte was taken. Megabytes may still be in socket
-	// buffers then, and the server has yet to hash and sync the archive, or wait for a slot and
-	// rebuild it from a delta.
-	answerStall = 3 * time.Minute
-	// uploadRetryWaits are the pauses before each retry of a whole upload; they outlast a server
-	// restart.
-	uploadRetryWaits = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second}
-)
-
-// PutSource uploads a packed source archive. When the connection breaks or stalls it asks whether
-// the server has the archive after all and, if not, sends it again, a few times; onRetry is called
-// before each pause.
-func (c *Client) PutSource(ctx context.Context, sha string, r io.ReaderAt, size int64, onRetry func(err error, wait time.Duration)) error {
-	send := func() error {
-		return c.sendZstd(ctx, "PUT", "/v1/sources/"+sha, io.NewSectionReader(r, 0, size), size)
-	}
-	err := send()
-	for _, wait := range uploadRetryWaits {
-		if err == nil || ctx.Err() != nil || !brokenOff(err) {
-			return err
-		}
-		onRetry(err, wait)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
-		var have bool
-		if have, err = c.HasSource(ctx, sha); err == nil && !have {
-			err = send()
-		}
-	}
-	return err
-}
-
-// brokenOff reports whether err is a failed connection rather than eve's answer, which would be the
-// same next time. A bare gateway error is a proxy (Tailscale Serve) that lost the server behind it.
-func brokenOff(err error) bool {
-	var answer *APIError
-	if !errors.As(err, &answer) {
-		return true
-	}
-	return answer.Code == "" && answer.Status >= http.StatusBadGateway && answer.Status <= http.StatusGatewayTimeout
-}
-
-// PostDelta has the server make the source sha out of the source base, which it already has, and
-// a delta (source.PackDelta). It doesn't retry.
-func (c *Client) PostDelta(ctx context.Context, sha, base string, r io.Reader, size int64) error {
-	return c.sendZstd(ctx, "POST", "/v1/sources/"+sha+"/delta?base="+base, r, size)
-}
-
-func (c *Client) sendZstd(ctx context.Context, method, path string, r io.Reader, size int64) error {
-	sctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stall := func(d time.Duration, what string) *time.Timer {
-		return time.AfterFunc(d, func() { cancel(fmt.Errorf("%s for %s", what, d)) })
-	}
-	body := &uploadBody{
-		r: r, left: size,
-		sending:   stall(uploadStall, "the upload made no progress"),
-		answering: stall(answerStall, "everything was sent, but no answer came"),
-	}
-	body.answering.Stop()
-	defer body.sending.Stop()
-	defer body.answering.Stop()
-
-	req, err := http.NewRequestWithContext(sctx, method, c.BaseURL+path, body)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("Content-Type", "application/zstd")
-	resp, err := c.HTTP.Do(req)
-	if err == nil {
-		defer func() { _ = resp.Body.Close() }()
-		err = decode(resp, nil)
-	}
-	var answer *APIError
-	if err == nil || errors.As(err, &answer) {
-		return err
-	}
-	c.reconnect()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if sctx.Err() != nil {
-		err = context.Cause(sctx)
-	}
-	return &ErrUnreachable{err}
-}
-
-// uploadBody restarts the stall timers whenever the transport comes for more, which it does once
-// the network has taken what it had.
-type uploadBody struct {
-	r                  io.Reader
-	left               int64
-	sending, answering *time.Timer
-}
-
-func (b *uploadBody) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	b.left -= int64(n)
-	if b.left > 0 {
-		b.sending.Reset(uploadStall)
-	} else {
-		b.sending.Stop()
-		b.answering.Reset(answerStall)
-	}
-	return n, err
-}
-
-// reconnect makes the next request open a new connection. Closing idle ones is not enough: an
-// HTTP/2 connection stuck in the middle of an upload isn't idle, and would be used again.
-func (c *Client) reconnect() {
-	t, ok := c.HTTP.Transport.(*http.Transport)
-	if c.HTTP.Transport == nil {
-		t, ok = http.DefaultTransport.(*http.Transport)
-	}
-	if !ok {
-		return
-	}
-	h := *c.HTTP
-	h.Transport = t.Clone()
-	c.HTTP = &h
-	t.CloseIdleConnections()
 }
 
 // Submit creates a job.
@@ -586,7 +463,7 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 	if *last > 0 {
 		r.Header.Set("Last-Event-ID", strconv.FormatInt(*last, 10))
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
 		return false, &ErrUnreachable{err}
 	}

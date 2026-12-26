@@ -249,11 +249,23 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 		"the server is too busy": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
 				if isDelta(req) {
-					http.Error(w, "busy", http.StatusServiceUnavailable)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: "not now", Code: "busy"})
 				}
 				return isDelta(req)
 			}
 		}, "PUT", "delta"},
+		"a proxy loses the server for a moment": {func(t *testing.T, r *deltaRig) {
+			lost := false
+			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
+				if !isDelta(req) || lost {
+					return false
+				}
+				lost = true
+				w.WriteHeader(http.StatusBadGateway)
+				return true
+			}
+		}, "delta", "delta"},
 		"the stored base is damaged": {func(t *testing.T, r *deltaRig) {
 			m, err := source.LoadManifest(r.manifest())
 			if err != nil {

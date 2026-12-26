@@ -274,11 +274,16 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	if err != nil {
 		return api.JobSource{}, err
 	}
-	if !have && !last.sendDelta(ctx, env, c, root, info) {
+	up := c.Upload(info.SHA256)
+	if !have && !last.sendDelta(ctx, env, up, root, info) {
 		if !env.JSON {
 			_, _ = fmt.Fprintf(env.Err, "uploading %s (%d files)\n", sizeguard.FormatBytes(info.Bytes), info.Stats.Files)
 		}
-		if err := c.PutSource(ctx, info.SHA256, tmp, info.Bytes, env.uploadBroke); err != nil {
+		if err := up.Whole(ctx, tmp, info.Bytes, func(err error, wait time.Duration) {
+			// Also with --json: it can be minutes.
+			_, _ = fmt.Fprintf(env.Err, "eve: the upload broke off (%v); trying again in %s, sending all %s again unless the server has it\n",
+				cause(err), wait, sizeguard.FormatBytes(info.Bytes))
+		}); err != nil {
 			return api.JobSource{}, err
 		}
 	}
@@ -290,11 +295,6 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 		src.Commit, src.Branch, src.Dirty = commit, branch, dirty
 	}
 	return src, nil
-}
-
-// uploadBroke says why an upload is taking longer; also with --json, as it can be minutes.
-func (e *Env) uploadBroke(err error, wait time.Duration) {
-	_, _ = fmt.Fprintf(e.Err, "eve: the upload broke off (%v); trying again in %s\n", cause(err), wait)
 }
 
 // cause is what broke the connection, without the hint about the build Mac and the request's URL.

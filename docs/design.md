@@ -354,14 +354,16 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
   record, it talks to the build Mac's own loopback address, the server compresses differently
   (below), the delta is over an eighth of the archive (or 64 MB), or the
   server refuses it for any reason (base pruned, digest differs, too busy). A delta whose
-  connection breaks is retried once.
+  connection breaks is retried once; one that stalls is not.
 - **An upload may be slow, but not stuck.** There is no limit on its total time. The client gives up
-  on a connection when the network takes no byte for 90 s, or when no answer comes for 3 minutes
-  after the last one: megabytes can still be in socket buffers then, and the server has to hash,
-  sync and perhaps rebuild. A whole upload that breaks off or stalls is retried up to three times,
-  after 1, 5 and 30 s (enough for a server restart), on a new connection and only if `HEAD` says the
-  server still lacks the archive. An answer from eve is final; a proxy's bare 502–504 counts as a
-  broken connection. A retry starts from the first byte: there is no resuming.
+  on a connection when the other end acknowledges nothing for 90 s (read from the kernel on Linux
+  and macOS; elsewhere, 2.5 minutes without the kernel taking a byte), or when no answer comes for
+  2.5 minutes after the last byte, which is longer than a rebuild may take. A whole upload that
+  breaks off or stalls is retried up to three times, after 1, 5 and 30 s (enough for a server
+  restart), on a new connection and only if `HEAD` says the server still lacks the archive. One
+  submit loses at most 6 minutes without progress to all this, deltas included, and sends at most
+  four times the archive plus the eighth for deltas. An answer from eve is final; a proxy's bare
+  502–504 counts as a broken connection. There is no resuming.
 - A delta and its base are hostile input like any upload: the merge applies extraction's path,
   type, symlink, secret and size rules, caps both decompressed streams, streams file content, and
   publishes nothing unless the digest matches.

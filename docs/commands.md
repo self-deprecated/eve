@@ -27,7 +27,8 @@ unused), or when over an eighth of the upload changed, it sends the whole tree a
 safe.
 
 An upload that breaks off or gets stuck is sent again by itself, up to three times; stderr says
-why. A slow one is left alone, however long it takes.
+why and how much is sent again. A slow one is left alone, however long it takes, but a submit gives
+up after losing 6 minutes without progress.
 
 ## Exit codes
 

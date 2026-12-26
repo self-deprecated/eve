@@ -73,8 +73,10 @@ func (s Store) Put(sha string, r io.Reader) error {
 // Limits on rebuilding, which shares the machine with builds. Past any of them the client sends
 // the whole archive, which costs the server next to nothing.
 const (
-	rebuildMinFree = 5e9              // bytes free on disk: a small delta makes a whole new archive
-	rebuildMaxTime = 60 * time.Second // for one rebuild; a 47 MB archive takes about one second
+	rebuildMinFree = 5e9 // bytes free on disk: a small delta makes a whole new archive
+	// RebuildMaxTime is for one rebuild; a 47 MB archive takes about one second. Clients wait longer
+	// than this for the answer.
+	RebuildMaxTime = 60 * time.Second
 )
 
 var (
@@ -132,7 +134,7 @@ func (s Store) Rebuild(ctx context.Context, sha, base string, delta io.Reader, m
 		return err
 	}
 	defer func() { _ = old.Close() }()
-	ctx, cancel := context.WithTimeoutCause(ctx, rebuildMaxTime, fmt.Errorf("%w: it takes too long", ErrBusy))
+	ctx, cancel := context.WithTimeoutCause(ctx, RebuildMaxTime, fmt.Errorf("%w: it takes too long", ErrBusy))
 	defer cancel()
 	return s.publish(sha, func(w io.Writer) error {
 		return applyDelta(ctxReader{ctx, old}, ctxReader{ctx, spool}, &limitWriter{w: w, left: maxBytes}, Limits{})
