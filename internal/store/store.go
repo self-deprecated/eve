@@ -143,6 +143,13 @@ var migrations = []string{
 	`ALTER TABLE simulators ADD COLUMN warm TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE simulators ADD COLUMN uses INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE simulators ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0`,
+	// List without an app. DESC, so jobs created in the same millisecond list in insertion order,
+	// as with jobs_app.
+	`CREATE INDEX jobs_created ON jobs(created_at DESC)`,
+	// Unfinished. SQLite uses it only while the query's condition matches this one (terminalList).
+	`CREATE INDEX jobs_unfinished ON jobs(created_at) WHERE state NOT IN
+		('succeeded','failed','rejected','needs_human','unavailable','cancelled','interrupted')`,
+	`CREATE INDEX outbox_job ON outbox(job_id)`, // OutboxForJob; an index ends in the rowid, here id
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -159,14 +166,32 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	for i := v; i < len(migrations); i++ {
-		if _, err := s.db.ExecContext(ctx, migrations[i]); err != nil {
+		if err := s.applyMigration(ctx, i); err != nil {
 			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE schema_version SET v = ?`, i+1); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+// applyMigration runs migrations[i] and records it in one transaction, so a crash leaves neither.
+// Recording it first takes the write lock: if another process migrated meanwhile, nothing matches.
+func (s *Store) applyMigration(ctx context.Context, i int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE schema_version SET v = ? WHERE v = ?`, i+1, i)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Job is a row of the jobs table.
@@ -320,7 +345,9 @@ func (s *Store) Supersedable(ctx context.Context, app, workspace, exceptID strin
 	if workspace == "" {
 		return nil, nil
 	}
-	return listJobs(ctx, s.db, `app = ? AND verb = ? AND workspace = ? AND state = ? AND shared = 0 AND id != ? ORDER BY created_at ASC`,
+	// The + keeps SQLite off jobs_app, which would read the app's whole history; few jobs are queued.
+	// rowid DESC is the order jobs_app gave jobs created in the same millisecond.
+	return listJobs(ctx, s.db, `+app = ? AND verb = ? AND workspace = ? AND state = ? AND shared = 0 AND id != ? ORDER BY created_at ASC, rowid DESC`,
 		app, string(api.VerbCheck), workspace, string(api.StateQueued), exceptID)
 }
 

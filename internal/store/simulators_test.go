@@ -82,7 +82,8 @@ func rewindSimulatorSchema(t *testing.T, st *Store, column string, setup ...stri
 		stmts = append(stmts, "ALTER TABLE simulators DROP COLUMN "+c)
 	}
 	// Undo the migrations after the simulators ones, which the rewind replays.
-	stmts = append(stmts, "DROP INDEX jobs_fingerprint", "ALTER TABLE jobs DROP COLUMN workspace",
+	stmts = append(stmts, "DROP INDEX jobs_created", "DROP INDEX jobs_unfinished", "DROP INDEX outbox_job",
+		"DROP INDEX jobs_fingerprint", "ALTER TABLE jobs DROP COLUMN workspace",
 		"ALTER TABLE jobs DROP COLUMN fingerprint", "ALTER TABLE jobs DROP COLUMN shared",
 		"ALTER TABLE simulators DROP COLUMN warm", "ALTER TABLE simulators DROP COLUMN uses",
 		"ALTER TABLE simulators DROP COLUMN used_at")
