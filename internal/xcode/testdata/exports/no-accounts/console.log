@@ -1,0 +1,7 @@
+2026-12-26 10:21:30.616 xcodebuild[1650:8535] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_10-21-30.615.xcdistributionlogs".
+error: exportArchive No Accounts
+
+error: exportArchive No profiles for 'dev.example.Demo' were found
+
+** EXPORT FAILED **
+

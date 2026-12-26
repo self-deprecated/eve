@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Failed exports reported at once
+- An export that fails with an error eve doesn't know ("No profiles for … were found") no longer
+  waits 10 minutes for App Store Connect, exports again and waits 10 more, holding a slot, when
+  Xcode's own distribution log proves it stopped before the upload step. eve asks Apple once and
+  reports the failure. Anything less certain (a dropped network, a killed tool, a restart, a log
+  that names no step) is reconciled as before.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

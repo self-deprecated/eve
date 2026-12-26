@@ -220,6 +220,8 @@ func (t *Testflight) measure(jc *queue.JobCtx, ws *workspace, archive string) (p
 // deliver signs and uploads in one xcodebuild call, then parks the job for processing.
 // retried is set for the single re-run after an inconclusive reconciliation.
 func (t *Testflight) deliver(jc *queue.JobCtx, ws *workspace, appID, archive string, retried bool) error {
+	// An earlier attempt of this job, even one before a restart, may have landed.
+	first := jc.Job.UploadIntent == ""
 	intent, _ := json.Marshal(uploadIntent{AppID: appID, Version: jc.Job.BuildVersion, Number: jc.Job.BuildNumber, Archive: archive})
 	if err := jc.EnterWith(api.StateDelivering, "signing and uploading build "+jc.Job.BuildNumber, func(j *store.Job) {
 		j.UploadIntent = string(intent)
@@ -265,8 +267,24 @@ func (t *Testflight) deliver(jc *queue.JobCtx, ws *workspace, appID, archive str
 		endWith(jc, f2, human)
 		return errHandled
 	}
+	if first && failed && ee.ExitCode > 0 && f2 != nil && xcode.ExportNeverUploaded(log) && t.unknownToApple(jc, appID) {
+		// Xcode's own log shows it stopped before the upload step: nothing to wait for.
+		f2.Log = fmt.Sprintf("eve logs %s --phase delivery --errors", jc.Job.ID)
+		_ = jc.FailWith(f2, nil)
+		return errHandled
+	}
 	// Ambiguous: maybe it uploaded and the tool lied, maybe the network dropped. Ask Apple.
 	return t.reconcile(jc, ws, appID, archive, retried, f2)
+}
+
+// unknownToApple checks once that App Store Connect shows no trace of the build. Any other
+// answer, or none, leaves the question to reconcile.
+func (t *Testflight) unknownToApple(jc *queue.JobCtx, appID string) bool {
+	if t.ASC == nil || appID == "" {
+		return false
+	}
+	r, err := t.ASC.ReconcileUntil(jc.Ctx, appID, jc.Job.BuildVersion, jc.Job.BuildNumber, 0, t.ReconcileInterval)
+	return err == nil && r.Status == asc.NotVisible
 }
 
 func (t *Testflight) reconcileAfterCrash(jc *queue.JobCtx, ws *workspace, appID, archive string) error {

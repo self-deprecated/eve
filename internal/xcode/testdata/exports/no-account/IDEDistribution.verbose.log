@@ -1,0 +1,130 @@
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreDistribution: 0x753188f810> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreDistributionVisionOS: 0x753188f850> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreDistribution: 0x753188f920> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAdHocVisionOS: 0x753188f770> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSAdHoc: 0x753188f870> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAdHoc: 0x753188f880> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAdHoc: 0x753188f8f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAdHoc: 0x753188f900>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSEnterprise: 0x753188f7d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodEnterpriseVisionOS: 0x753188f7f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSEnterprise: 0x753188f800> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSEnterprise: 0x753188f8a0>
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodDevelopmentSigned: 0x753188f790>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedVisionOS: 0x753188f7c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSDevelopmentSigned: 0x753188f820> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSDevelopmentSigned: 0x753188f860> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperIDNotarizedApp: 0x753188f7b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperID: 0x753188f890> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodSaveBuiltProducts: 0x753188f830> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedMac: 0x753188f8d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacApplication: 0x753188f8b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreValidationVisionOS: 0x753188f7e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreValidation: 0x753188f8c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreValidation: 0x753188f8e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodExportArchive: 0x753188f840> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreDistribution: 0x753188f810> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreDistributionVisionOS: 0x753188f850> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreDistribution: 0x753188f920> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAdHocVisionOS: 0x753188f770> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSAdHoc: 0x753188f870> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAdHoc: 0x753188f880> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAdHoc: 0x753188f8f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAdHoc: 0x753188f900> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSEnterprise: 0x753188f7d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodEnterpriseVisionOS: 0x753188f7f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSEnterprise: 0x753188f800> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSEnterprise: 0x753188f8a0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSigned: 0x753188f790> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedVisionOS: 0x753188f7c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSDevelopmentSigned: 0x753188f820> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSDevelopmentSigned: 0x753188f860> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperIDNotarizedApp: 0x753188f7b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperID: 0x753188f890> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodSaveBuiltProducts: 0x753188f830> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedMac: 0x753188f8d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacApplication: 0x753188f8b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreValidationVisionOS: 0x753188f7e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreValidation: 0x753188f8c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreValidation: 0x753188f8e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodExportArchive: 0x753188f840> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Available distribution methods: {(
+    <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750>,
+    <IDEDistributionMethodiOSAdHoc: 0x753188f900>,
+    <IDEDistributionMethodiOSEnterprise: 0x753188f8a0>,
+    <IDEDistributionMethodDevelopmentSigned: 0x753188f790>,
+    <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910>
+)}
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreDistribution: 0x753188f810> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreDistributionVisionOS: 0x753188f850> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreDistribution: 0x753188f920> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAdHocVisionOS: 0x753188f770> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSAdHoc: 0x753188f870> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAdHoc: 0x753188f880> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAdHoc: 0x753188f8f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAdHoc: 0x753188f900>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSEnterprise: 0x753188f7d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodEnterpriseVisionOS: 0x753188f7f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSEnterprise: 0x753188f800> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSEnterprise: 0x753188f8a0>
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodDevelopmentSigned: 0x753188f790>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedVisionOS: 0x753188f7c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSDevelopmentSigned: 0x753188f820> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSDevelopmentSigned: 0x753188f860> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperIDNotarizedApp: 0x753188f7b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperID: 0x753188f890> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodSaveBuiltProducts: 0x753188f830> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedMac: 0x753188f8d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacApplication: 0x753188f8b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreValidationVisionOS: 0x753188f7e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreValidation: 0x753188f8c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreValidation: 0x753188f8e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodExportArchive: 0x753188f840> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreDistribution: 0x753188f810> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreDistributionVisionOS: 0x753188f850> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreDistribution: 0x753188f920> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAdHocVisionOS: 0x753188f770> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSAdHoc: 0x753188f870> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAdHoc: 0x753188f880> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAdHoc: 0x753188f8f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSAdHoc: 0x753188f900> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSEnterprise: 0x753188f7d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodEnterpriseVisionOS: 0x753188f7f0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSEnterprise: 0x753188f800> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodiOSEnterprise: 0x753188f8a0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSigned: 0x753188f790> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedVisionOS: 0x753188f7c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodWatchOSDevelopmentSigned: 0x753188f820> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSDevelopmentSigned: 0x753188f860> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperIDNotarizedApp: 0x753188f7b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDeveloperID: 0x753188f890> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodSaveBuiltProducts: 0x753188f830> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodDevelopmentSignedMac: 0x753188f8d0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacApplication: 0x753188f8b0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodAppStoreValidationVisionOS: 0x753188f7e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodTVOSAppStoreValidation: 0x753188f8c0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodMacAppStoreValidation: 0x753188f8e0> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Accepted distribution method <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910>
+2026-12-26 08:53:16 +0000 [MT] Rejected distribution method <IDEDistributionMethodExportArchive: 0x753188f840> because it doesn't support distributing archive
+2026-12-26 08:53:16 +0000 [MT] Available distribution methods: {(
+    <IDEDistributionMethodiOSAppStoreDistribution: 0x753188f750>,
+    <IDEDistributionMethodiOSAdHoc: 0x753188f900>,
+    <IDEDistributionMethodiOSEnterprise: 0x753188f8a0>,
+    <IDEDistributionMethodDevelopmentSigned: 0x753188f790>,
+    <IDEDistributionMethodiOSAppStoreValidation: 0x753188f910>
+)}
+2026-12-26 08:53:16 +0000 [MT] IDEDistributionItem init <DVTFilePath:0x75300ded00:'~/w/Demo.xcarchive/Products/Applications/Demo.app'>
+2026-12-26 08:53:16 +0000 [MT] Set distributionItems on context: (
+    "<IDEDistributionItem: 0x7530378060; bundleID='dev.example.Demo', path='<DVTFilePath:0x75300ded00:'~/w/Demo.xcarchive/Products/Applications/Demo.app'>', codeSigningInfo='<_DVTCodeSigningInformation_Path: 0x7530378000; isSigned='0', isAdHocSigned='0', signingCertificate='(null)', entitlements='(null)', teamID='(null)', identifier='(null)', executablePath='(null)', hardenedRuntime='0'>'>"
+)
+2026-12-26 08:53:16 +0000 [MT] Archs to thin for item ~/w/Demo.xcarchive/Products/Applications/Demo.app are []
+2026-12-26 08:53:16 +0000 [MT] Distributable's provisioning style is Automatic
+2026-12-26 08:53:16 +0000 [MT] Step failed: <IDEDistributionUploadAccountStep: 0x7531a54760>: Error Domain=IDEDistributionErrorDomain Code=2 "Failed to Use Accounts" UserInfo={IDEDistributionErrorsAccountIssues=(
+), NSLocalizedDescription=Failed to Use Accounts, NSLocalizedRecoverySuggestion=App Store Connect access for “ABCDE12345” is required. Ensure that your Apple Account usernames and passwords are correct in Accounts settings.}

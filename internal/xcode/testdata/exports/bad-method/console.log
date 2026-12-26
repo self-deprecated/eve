@@ -1,0 +1,5 @@
+2026-12-26 08:53:24.301 xcodebuild[2214:10128] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_08-53-24.300.xcdistributionlogs".
+error: exportArchive exportOptionsPlist error for key "method" expected one {app-store-connect, release-testing, enterprise, debugging, validation} but found no-such-method
+
+** EXPORT FAILED **
+

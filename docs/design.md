@@ -300,6 +300,12 @@ On start, after killing orphaned process groups (§4.1), each non-terminal job r
 The same reconciliation runs when a live `delivering` call fails with an ambiguous error (network
 drop, altool-style false result).
 
+It is skipped only on proof that the upload step never started (`xcode.ExportNeverUploaded`): on
+the job's first delivery, xcodebuild itself printed `EXPORT FAILED`, and the
+`.xcdistributionlogs` bundle it names shows exactly one failed step: archive analysis, packaging,
+or signing with only certificate and profile errors. Neither place may show an upload or a network
+error. eve then asks Apple once; any trace of the build, or no answer, reconciles after all.
+
 ### 5.6 Concurrency
 
 `slots` jobs run at once (server.yml, default 2; Quartz has 8 cores and 16 GB). The worker

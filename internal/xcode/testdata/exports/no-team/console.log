@@ -1,0 +1,6 @@
+2026-12-26 08:53:19.198 xcodebuild[2142:9872] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_08-53-19.193.xcdistributionlogs".
+error: exportArchive No Team Found in Archive
+  Use the Signing & Capabilities editor to assign a team to the targets and build a new archive.
+
+** EXPORT FAILED **
+

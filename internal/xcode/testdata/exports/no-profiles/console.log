@@ -1,0 +1,4 @@
+2026-10-14 17:07:44.000 xcodebuild[1:1] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Quoth.xcdistributionlogs".
+error: exportArchive No profiles for 'ai.selfdeprecated.quoth' were found
+  Xcode couldn't find any iOS App Store provisioning profiles matching 'ai.selfdeprecated.quoth'.
+** EXPORT FAILED **

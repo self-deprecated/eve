@@ -1,0 +1,6 @@
+2026-12-26 08:53:16.365 xcodebuild[2040:9565] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_08-53-16.351.xcdistributionlogs".
+error: exportArchive Failed to Use Accounts
+  App Store Connect access for “ABCDE12345” is required. Ensure that your Apple Account usernames and passwords are correct in Accounts settings.
+
+** EXPORT FAILED **
+
