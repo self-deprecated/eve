@@ -245,7 +245,7 @@ func (s *System) pruneWorkspaces(ctx context.Context) {
 			continue
 		}
 		dir := filepath.Join(s.Config.DataDir, "jobs", j.ID)
-		for _, sub := range []string{"src", "unpacked", "tmp", "export", "secrets.xcconfig"} {
+		for _, sub := range []string{"src", "src.tmp", "unpacked", "tmp", "export", "secrets.xcconfig"} {
 			_ = os.RemoveAll(filepath.Join(dir, sub))
 		}
 		if !keep[j.ID] {
