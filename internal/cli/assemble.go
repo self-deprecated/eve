@@ -90,6 +90,7 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 	}
 	q := queue.New(st, cfg.DataDir, pipelines, sys.route, log)
 	q.Slots, q.PhoneHold = cfg.JobSlots(), cfg.Device.PhoneHold()
+	q.DerivedDirs, q.FreeDisk = cfg.DerivedLimit(), syscallStatfs{}.free
 	sys.Queue = q
 	lifecycle := &simulator.Manager{Store: st, DataDir: cfg.DataDir, Settings: cfg.Simulators}
 	q.Maintain = func(ctx context.Context) {

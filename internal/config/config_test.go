@@ -412,3 +412,14 @@ func TestIncrementalFor(t *testing.T) {
 		t.Error("an app's own setting wins over the server's")
 	}
 }
+
+func TestDerivedLimit(t *testing.T) {
+	for _, tc := range []struct{ dirs, slots, want int }{{0, 0, 4}, {0, 6, 6}, {1, 0, 2}, {8, 2, 8}} {
+		if got := (&Server{DerivedDirs: tc.dirs, Slots: tc.slots}).DerivedLimit(); got != tc.want {
+			t.Errorf("derivedDirs %d, slots %d: %d, want %d", tc.dirs, tc.slots, got, tc.want)
+		}
+	}
+	if err := (&Server{DerivedDirs: -1}).Validate(); err == nil || !strings.Contains(err.Error(), "derivedDirs") {
+		t.Errorf("a negative limit: %v", err)
+	}
+}

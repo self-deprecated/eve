@@ -33,7 +33,8 @@ const (
 	// follow at once, before it means the clock went back.
 	clockSlack = time.Minute
 
-	workExt   = ".work"
+	// WorkExt ends the name of the directory beside a derived data directory.
+	WorkExt   = ".work"
 	stateFile = "state.json"
 	format    = 1
 )
@@ -101,7 +102,7 @@ func (p Plan) String() string {
 // tree aside. The caller fills Src, calls Ready before the first xcodebuild and Built after each
 // that ran to its end, and always calls Close.
 func Open(ctx context.Context, derived string) (*Tree, error) {
-	work := derived + workExt
+	work := derived + WorkExt
 	t := &Tree{Src: filepath.Join(work, "src"), work: work, derived: derived}
 	if err := os.MkdirAll(work, 0o700); err != nil {
 		return nil, err
@@ -354,22 +355,31 @@ func (t *Tree) unlock() {
 
 // Warmth is how much a build may save by using a derived data directory, as far as its records say.
 type Warmth struct {
-	level int   // 0: everything compiles; 1: only what changed; 2: and the last tree was the same checkout's
-	last  int64 // when it was last built, in Unix seconds; 0 if never
+	Level Level
+	Last  int64 // when it was last built, in Unix seconds; 0 if never
 }
+
+// Level is what a build in a derived data directory would compile.
+type Level int
+
+const (
+	Cold Level = iota // everything
+	Warm              // what differs from another checkout's tree
+	Own               // what changed in the same checkout
+)
 
 // Look judges a derived data directory no job is using, for a build from checkout. It is a guess:
 // Ready decides.
 func Look(derived, checkout string, now time.Time) Warmth {
-	st, known := readState(derived + workExt)
+	st, known := readState(derived + WorkExt)
 	if !known {
 		return Warmth{}
 	}
-	w := Warmth{last: st.Stamp}
+	w := Warmth{Last: st.Stamp}
 	if st.Built && st.Boot == bootID() && !st.cleanDue(now) {
-		w.level = 1
+		w.Level = Warm
 		if checkout != "" && checkout == st.Checkout {
-			w.level = 2
+			w.Level = Own
 		}
 	}
 	return w
@@ -377,16 +387,43 @@ func Look(derived, checkout string, now time.Time) Warmth {
 
 // Better reports whether w promises a faster build than o; of equals, the last built is closest.
 func (w Warmth) Better(o Warmth) bool {
-	return w.level > o.level || w.level == o.level && w.last > o.last
+	return w.Level > o.Level || w.Level == o.Level && w.Last > o.Last
+}
+
+// Discard removes a derived data directory and its tree, and what is known about them, unless a job
+// has them. If it is cut short, the records say that nothing there can be used.
+func Discard(derived string) (removed bool, err error) {
+	work := derived + WorkExt
+	l, err := lockFile(work)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = l.Close() }()
+	if flock.Lock(l, false) != nil {
+		return false, nil
+	}
+	defer func() { _ = flock.Unlock(l) }()
+	t := Tree{work: work, derived: derived}
+	t.st, _ = readState(work)
+	t.st.Built, t.st.CleanAt = false, time.Time{}
+	if err := t.save(); err != nil {
+		return false, err
+	}
+	for _, p := range []string{derived, filepath.Join(work, "src"), filepath.Join(work, "src.tmp"), t.prev(), filepath.Join(work, stateFile)} {
+		if err := removeAll(p); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Remove forgets the source directory that belongs to derived: the next Open starts clean.
-func Remove(derived string) error { return removeAll(derived + workExt) }
+func Remove(derived string) error { return removeAll(derived + WorkExt) }
 
 // Prune removes the trees under root (<dataDir>/derived) that no job has used for idle: of apps no
 // longer built, or of slots the server no longer has. What is known about the derived data stays.
 func Prune(root string, now time.Time, idle time.Duration) (trees int, bytes int64) {
-	works, _ := filepath.Glob(filepath.Join(root, "*", "*"+workExt))
+	works, _ := filepath.Glob(filepath.Join(root, "*", "*"+WorkExt))
 	for _, work := range works {
 		if prune(work, now, idle, &bytes) {
 			trees++

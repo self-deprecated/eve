@@ -36,6 +36,9 @@ type Server struct {
 	// Slots is how many jobs run at once (default 2). Each has its own derived data and Simulator;
 	// the paired iPhone is still one job at a time (docs/design.md §5.6).
 	Slots int `yaml:"slots"`
+	// DerivedDirs is how many derived data directories an app's checks, or its device builds, may
+	// have, so that checkouts taking turns each find their last build (default 4; at least slots).
+	DerivedDirs int `yaml:"derivedDirs"`
 	// Incremental lets check and device builds reuse what the slot's last build of the app compiled
 	// (default true); an app's own setting wins (docs/design.md §5.6).
 	Incremental *bool `yaml:"incremental"`
@@ -55,6 +58,14 @@ func (s *Server) JobSlots() int {
 		return 2
 	}
 	return s.Slots
+}
+
+// DerivedLimit is how many derived data directories an app and verb may have.
+func (s *Server) DerivedLimit() int {
+	if s.DerivedDirs == 0 {
+		return max(4, s.JobSlots())
+	}
+	return max(s.DerivedDirs, s.JobSlots())
 }
 
 // SimulatorSettings applies only to devices created and recorded by this Eve installation.
@@ -391,6 +402,9 @@ func (s *Server) Validate() error {
 	}
 	if s.Slots < 0 {
 		errs = append(errs, errors.New("slots must be positive (1 runs one job at a time)"))
+	}
+	if s.DerivedDirs < 0 {
+		errs = append(errs, errors.New("derivedDirs must be positive (1 keeps one per slot)"))
 	}
 	if s.Device.PhoneHold() < 0 {
 		errs = append(errs, errors.New("device.hold must be non-negative (0s gives the phone up as soon as a job ends)"))

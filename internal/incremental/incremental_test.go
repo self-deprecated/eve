@@ -229,15 +229,15 @@ func TestWhateverIsUnclearIsNotReused(t *testing.T) {
 		"a day later":  {inputs: "x", at: start.Add(CleanAfter), clean: true},
 		"clock back":   {inputs: "x", at: start.Add(-time.Hour), clean: true},
 		"state lost": {inputs: "x", at: later, clean: true, between: func(t *testing.T, derived string, _ map[string]string) {
-			_ = os.Remove(filepath.Join(derived+workExt, stateFile))
+			_ = os.Remove(filepath.Join(derived+WorkExt, stateFile))
 		}},
 		"state damaged": {inputs: "x", at: later, clean: true, between: func(t *testing.T, derived string, _ map[string]string) {
-			mustWrite(t, filepath.Join(derived+workExt, stateFile), `{"format":1,"bui`)
+			mustWrite(t, filepath.Join(derived+WorkExt, stateFile), `{"format":1,"bui`)
 		}},
 		"restarted Mac": {inputs: "x", at: later, clean: true, between: func(t *testing.T, derived string, _ map[string]string) {
-			st, _ := readState(derived + workExt)
+			st, _ := readState(derived + WorkExt)
 			st.Boot = "another"
-			if err := (&Tree{work: derived + workExt, st: st}).save(); err != nil {
+			if err := (&Tree{work: derived + WorkExt, st: st}).save(); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -251,7 +251,7 @@ func TestWhateverIsUnclearIsNotReused(t *testing.T) {
 			files["current"] = "->App/b.swift"
 		}},
 		"tree gone": {inputs: "x", at: later, between: func(t *testing.T, derived string, _ map[string]string) {
-			_ = os.RemoveAll(filepath.Join(derived+workExt, "src"))
+			_ = os.RemoveAll(filepath.Join(derived+WorkExt, "src"))
 		}},
 		"built by something else": {inputs: "x", at: later, between: func(t *testing.T, derived string, _ map[string]string) {
 			fakeXcode{derived}.build(t, t.TempDir(), -1)
@@ -430,7 +430,7 @@ func TestHardLinksAndReadOnlyDirectories(t *testing.T) {
 		_ = os.Chmod(filepath.Join(tr.Src, "mod"), 0o555)
 		tr.Close()
 	}
-	_ = os.Chmod(filepath.Join(derived+workExt, "src", "mod"), 0o755)
+	_ = os.Chmod(filepath.Join(derived+WorkExt, "src", "mod"), 0o755)
 }
 
 func TestRecheck(t *testing.T) {
@@ -501,9 +501,9 @@ func TestPruneLeavesTreesInUse(t *testing.T) {
 	}
 	long := start.Add(-10 * 24 * time.Hour)
 	for _, s := range slots[1:] {
-		_ = os.Chtimes(filepath.Join(root, "app", s+workExt, stateFile), long, long)
+		_ = os.Chtimes(filepath.Join(root, "app", s+WorkExt, stateFile), long, long)
 	}
-	l, _ := lockFile(filepath.Join(root, "app", "check-3"+workExt))
+	l, _ := lockFile(filepath.Join(root, "app", "check-3"+WorkExt))
 	defer func() { _ = l.Close() }()
 	busy := &Tree{lock: l}
 	if err := lockNow(l); err != nil {
@@ -515,7 +515,7 @@ func TestPruneLeavesTreesInUse(t *testing.T) {
 	busy.unlock()
 	var left []string
 	for _, s := range slots {
-		if _, err := os.Stat(filepath.Join(root, "app", s+workExt, "src")); err == nil {
+		if _, err := os.Stat(filepath.Join(root, "app", s+WorkExt, "src")); err == nil {
 			left = append(left, s)
 		}
 	}
@@ -587,4 +587,28 @@ func TestLookPrefersWhatSavesMost(t *testing.T) {
 
 	now = start.Add(CleanAfter) // own is due to be emptied, recent is not
 	better("what will not be emptied", look(recent, "ws/a"), look(own, "ws/a"))
+}
+
+func TestDiscard(t *testing.T) {
+	derived := filepath.Join(t.TempDir(), "check-2")
+	job(t, derived, abc(), "in", start)
+	tr := open(t, derived)
+	if removed, err := Discard(derived); removed || err != nil {
+		t.Fatalf("a job has it: %t, %v", removed, err)
+	}
+	tr.Close()
+	if removed, err := Discard(derived); !removed || err != nil {
+		t.Fatalf("%t, %v", removed, err)
+	}
+	for _, p := range []string{derived, filepath.Join(derived+WorkExt, "src")} {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s is still there", p)
+		}
+	}
+	if w := Look(derived, "", start); w != (Warmth{}) {
+		t.Errorf("still known: %+v", w)
+	}
+	if p, _ := job(t, derived, abc(), "in", start.Add(time.Minute)); !p.Clean {
+		t.Errorf("the next build is %v", p)
+	}
 }

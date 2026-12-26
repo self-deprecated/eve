@@ -5,11 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
-	"github.com/self-deprecated/eve/internal/incremental"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
@@ -19,7 +17,7 @@ type JobCtx struct {
 	Ctx context.Context
 	Job store.Job
 	Dir string // <dataDir>/jobs/<id>
-	// derived is which of its app's derived data directories the job has to itself (takeDerivedLocked).
+	// derived is which of its app's derived data directories the job has to itself (derived.go).
 	derived int
 	q       *Queue
 }
@@ -155,33 +153,7 @@ func (jc *JobCtx) failDetached(class, summary string) error {
 func (q *Queue) NewJobCtx(ctx context.Context, j store.Job) *JobCtx { return q.newJobCtx(ctx, j) }
 
 // DerivedData is the derived data directory this job has to itself: <dataDir>/derived/<app>/<verb>,
-// or one of -2, -3 … for jobs of the same app and verb that run at once (takeDerivedLocked).
+// or one of -2, -3 … (derived.go).
 func (jc *JobCtx) DerivedData(verb api.Verb) string {
 	return jc.q.derivedData(jc.Job.App, verb, jc.derived)
-}
-
-func (q *Queue) derivedData(app string, verb api.Verb, n int) string {
-	dir := filepath.Join(q.DataDir, "derived", app, string(verb))
-	if n > 0 {
-		dir += "-" + strconv.Itoa(n+1)
-	}
-	return dir
-}
-
-// takeDerivedLocked picks which of the derived data directories of j's app and verb j builds in, of
-// the one per slot there may be: of those no running job has, the one that promises the fastest
-// build. The caller holds q.mu; exec gives the directory back.
-func (q *Queue) takeDerivedLocked(j store.Job) int {
-	best, found, warmest := 0, false, incremental.Warmth{}
-	for n := range max(q.Slots, 1) {
-		dir := q.derivedData(j.App, j.Verb, n)
-		if q.derived[dir] {
-			continue
-		}
-		if w := incremental.Look(dir, j.Workspace, time.Now()); !found || w.Better(warmest) {
-			best, found, warmest = n, true, w
-		}
-	}
-	q.derived[q.derivedData(j.App, j.Verb, best)] = true
-	return best
 }
