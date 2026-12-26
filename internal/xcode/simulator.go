@@ -25,6 +25,7 @@ type SimSpec struct {
 	Scheme       string
 	DerivedData  string
 	XCConfig     string
+	Arch         string // builds only: the one architecture to build; "" for all of them
 	SimulatorID  string // test runs only
 	ResultBundle string // test runs only
 	// Test selection (test runs only): a test plan, and test identifiers to run only or skip.
@@ -38,6 +39,9 @@ func SimBuildArgs(s SimSpec) []string {
 	args := []string{
 		"build", projectFlag(s.Project), s.Project, "-scheme", s.Scheme, "-configuration", "Debug",
 		"-destination", "generic/platform=iOS Simulator",
+	}
+	if s.Arch != "" {
+		args = append(args, "ARCHS="+s.Arch)
 	}
 	return append(args, s.common()...)
 }
@@ -78,8 +82,7 @@ func (s SimSpec) common() []string {
 // AdHocSigning signs Simulator builds locally, overriding the project's team and profiles.
 var AdHocSigning = []string{"CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual", "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER="}
 
-// SimulatorBuild runs a Simulator build.
-func (t Tools) SimulatorBuild(ctx context.Context, s SimSpec, log io.Writer) error {
+func (t Tools) simulatorBuild(ctx context.Context, s SimSpec, log io.Writer) error {
 	return t.must(ctx, run.Cmd{Name: "/usr/bin/xcodebuild", Args: SimBuildArgs(s), Dir: s.Dir, Env: t.Env, Stdout: log, Stderr: log}, "xcodebuild build")
 }
 

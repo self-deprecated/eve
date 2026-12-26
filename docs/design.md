@@ -502,6 +502,12 @@ released only after job recovery. Names alone never establish ownership. Timed b
 (`renew --for`, capped by the server) support another workflow or a human; settled records never
 trigger another shutdown after an external boot.
 See [operations](operations.md) for configuration and the separate mono-nix shared-host boundary.
+A check without tests builds with `ARCHS=arm64` when the build Mac is Apple silicon: the generic
+destination compiles everything a second time for Intel Simulators, which nothing here runs
+(tests already build for their one Simulator). If the log shows that a target excludes arm64
+(`EXCLUDED_ARCHS`, usual with an Intel-only library), eve builds again for every architecture, even
+after a "success", which may have compiled nothing. `check.allArchs: true` in
+eve.yml always builds them all.
 `check.simulator` in eve.yml picks the device type. `check.groups` splits the tests: `default`
 runs on every check and named groups on request (`--tests`), each as its own `xcodebuild test`
 on the same Simulator, stopping after the first group that fails (§21.3 step 1).
