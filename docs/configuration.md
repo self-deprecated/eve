@@ -51,10 +51,11 @@ apps:
 #   bundleId: "com.example.{app}"  # required; {app} is the app's name from eve.yml
 #   testflight: {group: Internal}  # any key an apps: entry takes, shared by every other app
 
-# slots: 2                         # jobs that run at once; each has its own derived data and Simulator
+# slots: 2                         # jobs that run at once, never sharing derived data or a Simulator
+# derivedDirs: 4                   # most build caches an app's checks may have, for checkouts that take turns; at least slots
 # device:
 #   default: "Sam’s iPhone"        # default phone for every app
-#   hold: 5m                       # the phone stays with the checkout whose phone job just ended; 0s: no hold
+#   hold: 5m                       # the phone stays with the checkout whose exec on it just ended (after `device`: 1m at most); 0s: no hold
 #   bridge:                        # `eve bridge`: reach the phone over Tailscale away from home
 #     phone: iphone183             # its tailnet name or address (default: the only iPhone online)
 #     interface: en0               # the build Mac's LAN interface
@@ -160,6 +161,7 @@ device:
   configuration: Release           # what `eve submit device` builds (default Debug)
 exec:
   phone: [ios/test-carplay.sh]     # scripts that use the paired iPhone: they run alone on it, like --phone
+  skipPrepare: [ios/click.sh]      # commands that need no generated project: run without XcodeGen and pre
 xcode: "26"                        # refuse to build with another Xcode ("26" matches 26.x)
 ```
 
@@ -172,10 +174,19 @@ group, so the check an agent runs on every change stays short.
 **Slots and the phone.** The server runs `slots` jobs at once. Jobs that use the paired iPhone
 (`device`, and `exec` with `--phone` or a command naming a script in `exec.phone`) also take the
 phone, one at a time; a phone job waits for it while other jobs pass. When one ends, the phone
-stays with that checkout for `device.hold`, so a CarPlay run followed by a few clicks isn't
+stays with that checkout for `device.hold` (at most a minute after a `device` job), so a CarPlay run followed by a few clicks isn't
 interleaved with another checkout's. Exec scripts that drive a Simulator must create their own
 device (by UDID) and use their own ports and derived data, since another job's script may run
 beside them; never `booted`, `shutdown all` or `erase all`.
+
+**Quick exec commands.** Every `exec` job starts from a fresh copy of the repository and runs
+XcodeGen and `pre` first, which can take far longer than the command: a click on the phone, a
+screenshot. List a command under `exec.skipPrepare` if it needs nothing they make, and it starts
+as soon as the source is unpacked. An entry is a command's first words, as typed after `--`:
+`ios/click.sh`, or `ios/carplay.sh tap` to skip for that subcommand only. `bash ios/click.sh`
+matches too; `bash -c "…"` never does. Such a command must not count on the `.xcodeproj`,
+`node_modules`, `Pods` or servers that `pre` starts, and `$EVE_PROJECT_DIR` may not exist.
+Update the server and every client before adding the key: older ones refuse unknown keys.
 
 **Reuse.** A check whose app, uploaded tree and test groups match a check still queued or running
 from another checkout joins that job instead of running again. A checkout resubmitting the same

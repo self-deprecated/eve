@@ -48,14 +48,38 @@ func (o *fakeOutbox) get(id int64) fakeRow {
 	return *o.rows[id-1]
 }
 
-func (o *fakeOutbox) Due(_ context.Context, now time.Time, limit int) ([]Delivery, error) {
+// hostOf is the address up to its path, as in the store.
+func hostOf(address string) string {
+	scheme, rest, _ := strings.Cut(address, "://")
+	host, _, _ := strings.Cut(rest, "/")
+	return scheme + "://" + host
+}
+
+func (o *fakeOutbox) DueHosts(_ context.Context, now time.Time) ([]string, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var out []Delivery
+	var out []string
 	for _, r := range o.rows {
-		if !r.delivered && !r.exhausted && !r.next.After(now) && len(out) < limit {
-			out = append(out, r.Delivery)
+		if h := hostOf(r.Target.Address); !r.delivered && !r.exhausted && !r.next.After(now) && !slices.Contains(out, h) {
+			out = append(out, h)
 		}
+	}
+	return out, nil
+}
+
+func (o *fakeOutbox) Due(_ context.Context, host string, now time.Time, limit int) ([]Delivery, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var due []*fakeRow
+	for _, r := range o.rows {
+		if !r.delivered && !r.exhausted && !r.next.After(now) && hostOf(r.Target.Address) == host {
+			due = append(due, r)
+		}
+	}
+	slices.SortStableFunc(due, func(a, b *fakeRow) int { return a.next.Compare(b.next) })
+	var out []Delivery
+	for _, r := range due[:min(limit, len(due))] {
+		out = append(out, r.Delivery)
 	}
 	return out, nil
 }

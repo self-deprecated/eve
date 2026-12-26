@@ -5,10 +5,8 @@ package server
 
 import (
 	"archive/tar"
-	"bufio"
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +25,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/queue"
+	"github.com/self-deprecated/eve/internal/source"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
@@ -35,6 +33,7 @@ import (
 type Sources interface {
 	Has(sha string) bool
 	Put(sha string, r io.Reader) error
+	Rebuild(ctx context.Context, sha, base string, delta io.Reader, maxBytes int64) error
 }
 
 // Server holds the API's dependencies. Optional hooks may be nil.
@@ -58,8 +57,14 @@ type Server struct {
 	ErrorLines func(log []byte, max int) []string
 	// MaxUpload caps a source upload (compressed).
 	MaxUpload int64
+	// Reusable finds a finished check that can stand in for one submitted from workspace
+	// (docs/design.md §21.3 step 5).
+	Reusable func(ctx context.Context, req api.JobRequest, workspace string) (store.Job, bool)
 	// Bridge runs the travel bridge to the phone (eve bridge); nil when unavailable.
 	Bridge Bridge
+	// Stopping, when closed, ends event streams: they would otherwise hold up a graceful
+	// shutdown for all of its deadline. Their clients reconnect with Last-Event-ID.
+	Stopping <-chan struct{}
 }
 
 // Bridge is the travel bridge (internal/bridge.Manager).
@@ -85,20 +90,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/version", s.version)
 	mux.HandleFunc("HEAD /v1/sources/{sha}", s.headSource)
 	mux.HandleFunc("PUT /v1/sources/{sha}", s.putSource)
+	mux.HandleFunc("POST /v1/sources/{sha}/delta", s.postDelta)
 	mux.HandleFunc("POST /v1/jobs", s.createJob)
-	mux.HandleFunc("GET /v1/jobs", s.listJobs)
-	mux.HandleFunc("GET /v1/jobs/{id}", s.getJob)
+	mux.HandleFunc("GET /v1/jobs", gzipped(s.listJobs))
+	mux.HandleFunc("GET /v1/jobs/{id}", gzipped(s.getJob))
 	mux.HandleFunc("GET /v1/jobs/{id}/events", s.events)
 	mux.HandleFunc("GET /v1/jobs/{id}/logs", s.listLogs)
-	mux.HandleFunc("GET /v1/jobs/{id}/logs/{phase}", s.getLog)
+	mux.HandleFunc("GET /v1/jobs/{id}/logs/{phase}", gzipped(s.getLog))
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{name}", s.getArtifact)
-	mux.HandleFunc("GET /v1/jobs/{id}/size", s.size)
+	mux.HandleFunc("GET /v1/jobs/{id}/size", gzipped(s.size))
 	mux.HandleFunc("GET /v1/jobs/{id}/deliveries", s.deliveries)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancel)
 	mux.HandleFunc("POST /v1/jobs/{id}/confirm", s.confirm)
 	mux.HandleFunc("POST /v1/jobs/{id}/reject", s.reject)
 	mux.HandleFunc("GET /v1/apps", s.apps)
-	mux.HandleFunc("GET /v1/apps/{app}/builds", s.builds)
+	mux.HandleFunc("GET /v1/apps/{app}/builds", gzipped(s.builds))
 	mux.HandleFunc("GET /v1/apps/{app}/source-stats", s.sourceStats)
 	mux.HandleFunc("GET /v1/apps/{app}/baseline", s.getBaseline)
 	mux.HandleFunc("PUT /v1/apps/{app}/baseline", s.putBaseline)
@@ -131,7 +137,7 @@ func tokenOf(r *http.Request) store.TokenInfo {
 }
 
 func (s *Server) version(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel})
+	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel, DeltaFormat: source.DeltaFormat()})
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -163,6 +169,48 @@ func (s *Server) putSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "bad_source", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"sha256": sha})
+}
+
+// postDelta stores the source sha by applying the delta in the body to the stored source ?base=.
+// Whatever the refusal, the client sends the whole archive instead.
+func (s *Server) postDelta(w http.ResponseWriter, r *http.Request) {
+	sha, base := r.PathValue("sha"), r.URL.Query().Get("base")
+	if !shaRe.MatchString(sha) || !shaRe.MatchString(base) {
+		writeErr(w, http.StatusBadRequest, "bad_digest", "digests must be 64 lowercase hex characters")
+		return
+	}
+	if s.Sources.Has(sha) {
+		writeJSON(w, http.StatusOK, map[string]string{"sha256": sha})
+		return
+	}
+	if !s.Sources.Has(base) {
+		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
+		return
+	}
+	// Too large to be a delta: refused before it is received.
+	if r.ContentLength > source.MaxDeltaBytes {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", fmt.Sprintf("a delta may have at most %d bytes", source.MaxDeltaBytes))
+		return
+	}
+	err := s.Sources.Rebuild(r.Context(), sha, base, http.MaxBytesReader(w, r.Body, s.MaxUpload), s.MaxUpload)
+	if err != nil {
+		s.Log.Warn("source delta refused", "token", tokenOf(r).Name, "sha", sha, "base", base, "err", err)
+	}
+	// 404 and 503 pass; on anything else the client gives deltas a rest. That answer never says
+	// why: the reason, or the digest that came out instead, could tell the caller about a base it
+	// has not seen.
+	switch {
+	case errors.Is(err, source.ErrBusy):
+		writeErr(w, http.StatusServiceUnavailable, "busy", "the server can't rebuild a source now; upload it whole")
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
+		return
+	case err != nil:
+		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", "the delta does not give that source; upload it whole")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"sha256": sha})
@@ -217,10 +265,19 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	if req.Source.Workspace != "" {
 		workspace = ti.Name + "/" + req.Source.Workspace
 	}
+	var passed store.Job
+	reuse := false
+	if s.Reusable != nil && req.Verb == api.VerbCheck {
+		passed, reuse = s.Reusable(r.Context(), req, workspace)
+	}
+	fp := fingerprint(req)
+	if reuse {
+		fp = "" // about to end: a checkout that wants a run must not join it
+	}
 	j, existing, err := s.Store.CreateJob(r.Context(), store.Job{
 		App: req.App, Verb: req.Verb, SourceSHA: req.Source.SHA256, IdempotencyKey: req.IdempotencyKey,
 		Request: req, TokenName: ti.Name, Requester: r.Header.Get("Tailscale-User-Login"),
-		Workspace: workspace, Fingerprint: fingerprint(req),
+		Workspace: workspace, Fingerprint: fp,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store", err.Error())
@@ -242,7 +299,16 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if !existing {
+	if !existing && reuse {
+		// If the worker took the job first, it simply runs.
+		switch done, err := s.Queue.Reuse(r.Context(), j.ID, passed); {
+		case err == nil:
+			created.State, created.Reused = done.State, passed.ID
+		case !errors.Is(err, store.ErrStateChanged):
+			s.Log.Error("reuse", "job", j.ID, "of", passed.ID, "err", err)
+		}
+	}
+	if !existing && created.Reused == "" {
 		s.Queue.Kick()
 	}
 	status := http.StatusCreated
@@ -256,14 +322,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 // again: the same app, uploaded tree and test groups (docs/design.md §21). Empty means never
 // join: other verbs, in-place path builds, and --no-reuse.
 func fingerprint(req api.JobRequest) string {
-	if req.Verb != api.VerbCheck || req.Source.SHA256 == "" || req.Options.NoReuse {
+	if req.Options.NoReuse {
 		return ""
 	}
-	groups := slices.Clone(req.Options.Tests)
-	slices.Sort(groups)
-	groups = slices.Compact(groups)
-	sum := sha256.Sum256([]byte(strings.Join([]string{req.App, string(req.Verb), req.Source.SHA256, strings.Join(groups, ",")}, "\x00")))
-	return hex.EncodeToString(sum[:])
+	return store.CheckFingerprint(req)
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +384,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	fl.Flush() // a client on a quiet job learns it is connected now, not at the first heartbeat
 
 	send := func(ev api.Event) bool {
 		b, _ := json.Marshal(ev)
@@ -353,6 +416,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.Stopping:
 			return
 		case _, open := <-live:
 			if !open {
@@ -398,19 +463,45 @@ func (s *Server) getLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_phase", "invalid phase")
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(s.jobDir(j.ID), "logs", phase+".log"))
+	path := filepath.Join(s.jobDir(j.ID), "logs", phase+".log")
+	f, err := os.Open(path)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not_found", "no log for phase "+phase)
 		return
 	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		writeErr(w, http.StatusNotFound, "not_found", "no log for phase "+phase)
+		return
+	}
+	// A log still being written is served up to the size it has now.
+	size := fi.Size()
 	q := r.URL.Query()
 	if q.Get("errors") == "1" && s.ErrorLines != nil {
-		b = []byte(strings.Join(s.ErrorLines(b, 80), "\n") + "\n")
+		b, err := os.ReadFile(path)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "log_unreadable", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, strings.Join(s.ErrorLines(b, 80), "\n")+"\n")
 	} else if n, _ := strconv.Atoi(q.Get("tail")); n > 0 {
-		b = tail(b, n)
+		off, err := tailOffset(f, size, n)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "log_unreadable", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if err := copyLines(w, f, off, size); err != nil {
+			panic(http.ErrAbortHandler) // drop the connection, so the client sees the cut
+		}
+	} else {
+		// With its length declared, a copy that stops early is an error to the client.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		_, _ = io.CopyN(w, f, size)
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write(b)
 }
 
 func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
@@ -721,15 +812,56 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, api.ErrorBody{Error: msg, Code: code})
 }
 
-func tail(b []byte, n int) []byte {
-	sc := bufio.NewScanner(strings.NewReader(string(b)))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-		if len(lines) > n {
-			lines = lines[1:]
+// tailOffset returns where the last n lines of f's first size bytes start, reading backwards.
+func tailOffset(f io.ReaderAt, size int64, n int) (int64, error) {
+	buf := make([]byte, 64<<10)
+	for end := size; end > 0; {
+		b := buf[:min(int64(len(buf)), end)]
+		start := end - int64(len(b))
+		if _, err := f.ReadAt(b, start); err != nil {
+			return 0, err
 		}
+		for i := bytes.LastIndexByte(b, '\n'); i >= 0; i = bytes.LastIndexByte(b[:i], '\n') {
+			at := start + int64(i) + 1
+			if at == size {
+				continue // the log's final newline starts no line
+			}
+			if n--; n == 0 {
+				return at, nil
+			}
+		}
+		end = start
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
+	return 0, nil
+}
+
+// copyLines copies f from off to size to w, with CRLF line ends turned into LF and the last line
+// always ended. A file that got shorter meanwhile is an error.
+func copyLines(w io.Writer, f io.ReaderAt, off, size int64) error {
+	buf := make([]byte, 64<<10)
+	last := byte(0)
+	held := 0 // 1 when buf[0] is a CR held back until the byte after it is known
+	for off < size {
+		b := buf[:min(int64(len(buf)), int64(held)+size-off)]
+		if _, err := f.ReadAt(b[held:], off); err != nil {
+			return err
+		}
+		off += int64(len(b) - held)
+		held = 0
+		if last = b[len(b)-1]; last == '\r' {
+			b, held = b[:len(b)-1], 1
+		}
+		if bytes.Contains(b, []byte("\r\n")) {
+			b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		buf[0] = '\r' // read again only when held
+	}
+	if last != '\n' {
+		_, err := w.Write([]byte("\n"))
+		return err
+	}
+	return nil
 }

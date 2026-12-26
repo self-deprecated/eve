@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/client"
@@ -44,8 +46,11 @@ func submitCmd(env *Env) *cobra.Command {
 			"app (exec needs allowExec); submit refuses anything else with exit 64 before uploading.\n\n" +
 			"A check runs eve.yml's \"default\" test group, plus any named with --tests. A new check cancels\n" +
 			"this checkout's older checks that are still queued (--no-supersede keeps them), and joins a\n" +
-			"queued or running check of the same tree from another checkout instead of running it twice\n" +
-			"(check.reuse in eve.yml, --reuse and --no-reuse decide).\n\n" +
+			"queued or running check of the same tree from another checkout instead of running it twice.\n" +
+			"If another checkout's check of the same tree passed its tests in the last 24 hours, with the\n" +
+			"same Xcode, Simulator and server settings, the new one succeeds at once and its result names\n" +
+			"that job in \"reused\". Submitting again from the same checkout always runs. check.reuse in\n" +
+			"eve.yml, --reuse and --no-reuse decide.\n\n" +
 			"Jobs run side by side, a few at a time. Only one job at a time uses the paired iPhone: device,\n" +
 			"and exec with --phone or a script eve.yml's exec.phone names. After one ends, the same checkout\n" +
 			"keeps the phone for a few minutes, so its next phone job goes before other checkouts'.",
@@ -65,8 +70,8 @@ func submitCmd(env *Env) *cobra.Command {
 	fl.StringVar(&f.path, "path", "", "build this checkout in place on the build Mac instead of uploading (owner token only)")
 	fl.BoolVar(&f.wait, "wait", false, "then follow the job like `eve wait`; the exit code is the outcome")
 	fl.StringSliceVar(&f.tests, "tests", nil, "check: eve.yml test groups to run besides \"default\" (comma-separated or repeated; all = every group)")
-	fl.BoolVar(&f.reuse, "reuse", false, "check: join another checkout's queued or running check of the same tree (overrides check.reuse)")
-	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued or running")
+	fl.BoolVar(&f.reuse, "reuse", false, "check: join or reuse another checkout's check of the same tree (overrides check.reuse)")
+	fl.BoolVar(&f.noReuse, "no-reuse", false, "check: always run, even if another checkout's check of the same tree is queued, running or passed")
 	fl.BoolVar(&f.noSupersede, "no-supersede", false, "check: keep this checkout's older queued checks instead of cancelling them")
 	fl.BoolVar(&f.phone, "phone", false, "exec: the command uses the paired iPhone, so it waits for the phone and runs alone on it (eve.yml exec.phone does this for named scripts)")
 	f.follow.register(cmd)
@@ -115,24 +120,28 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 		return &ExitError{Code: api.ExitUsage, Err: err}
 	}
 	req.App = pick(f.app, repo.App)
-	if err := c.CheckServer(ctx); err != nil {
+	server, err := c.CheckServer(ctx)
+	if err != nil {
 		return &ExitError{Code: api.ExitUnavailable, Err: fmt.Errorf("%w; nothing was uploaded", err)}
 	}
 	if err := checkVerb(ctx, c, req.App, verb); err != nil {
 		return err
 	}
+	workspace, label, err := client.Workspace(root)
+	if err != nil {
+		return fmt.Errorf("identifying this checkout: %w", err)
+	}
 	if f.path != "" {
 		req.Source = api.JobSource{Path: root}
 	} else {
-		src, err := upload(ctx, env, c, root, repo, req.App, f.acceptSource)
+		last := loadLastUpload(c.BaseURL, workspace, server)
+		src, err := upload(ctx, env, c, root, repo, req.App, f.acceptSource, last)
 		if err != nil {
 			return err
 		}
 		req.Source = src
 	}
-	if req.Source.Workspace, req.Source.WorkspaceLabel, err = client.Workspace(root); err != nil {
-		return fmt.Errorf("identifying this checkout: %w", err)
-	}
+	req.Source.Workspace, req.Source.WorkspaceLabel = workspace, label
 
 	// Known before the server answers: if the response is lost, the same key returns the same job.
 	_, _ = fmt.Fprintf(env.Err, "eve: submitting %s for %s (idempotency key %s; if this command dies, rerun it with --idempotency-key %s)\n",
@@ -154,6 +163,8 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 		switch {
 		case created.Joined:
 			state = "joined another checkout's " + string(created.State) + " check of the same tree:"
+		case created.Reused != "":
+			state = "succeeded without rerunning tests (reused " + created.Reused + "):"
 		case created.Existing:
 			state = "already submitted (" + string(created.State) + ")"
 		}
@@ -165,6 +176,8 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 	switch {
 	case created.Joined:
 		_, _ = fmt.Fprintf(env.Err, "eve: joined %s, another checkout's %s check of the same tree; following it\n", created.ID, created.State)
+	case created.Reused != "":
+		_, _ = fmt.Fprintf(env.Err, "eve: job %s succeeded without rerunning tests: %s already passed on the same tree\n", created.ID, created.Reused)
 	default:
 		_, _ = fmt.Fprintf(env.Err, "eve: job %s accepted; following it\n", created.ID)
 	}
@@ -230,7 +243,7 @@ func checkVerb(ctx context.Context, c *client.Client, app string, verb api.Verb)
 }
 
 // upload lists, size-checks, packs and uploads the tree; it returns the job's source.
-func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string) (api.JobSource, error) {
+func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string, last *lastUpload) (api.JobSource, error) {
 	list, err := source.List(root, repo.Ignore)
 	if err != nil {
 		return api.JobSource{}, err
@@ -240,14 +253,14 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	}
 	in := sizeguard.SourceInput{Files: sourceFiles(list.Files), Excluded: sourceFiles(list.Excluded)}
 	in.Stats = sizeguard.SourceStatsOf(in.Files)
-	last, err := c.SourceStats(ctx, app)
+	accepted, err := c.SourceStats(ctx, app)
 	if err != nil {
 		return api.JobSource{}, err
 	}
 	// The server owns the thresholds; the client uses the defaults merged with nothing, which is
 	// what every app runs with unless server.yml overrides them (the server re-checks nothing
 	// here: the point is to stop before uploading).
-	verdict := sizeguard.CheckSource(in, last, config.DefaultSizeGuard().Source)
+	verdict := sizeguard.CheckSource(in, accepted, config.DefaultSizeGuard().Source)
 	if verdict.Tripped && strings.TrimSpace(accept) == "" {
 		_, _ = fmt.Fprint(env.Err, verdict.Render())
 		_, _ = fmt.Fprintln(env.Err, "Nothing was uploaded.")
@@ -268,22 +281,40 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 	if err != nil {
 		return api.JobSource{}, err
 	}
-	if !have {
-		if _, err := tmp.Seek(0, 0); err != nil {
-			return api.JobSource{}, err
-		}
+	up := c.Upload(info.SHA256)
+	if !have && !last.sendDelta(ctx, env, up, root, info) {
 		if !env.JSON {
 			_, _ = fmt.Fprintf(env.Err, "uploading %s (%d files)\n", sizeguard.FormatBytes(info.Bytes), info.Stats.Files)
 		}
-		if err := c.PutSource(ctx, info.SHA256, tmp, info.Bytes); err != nil {
+		if err := up.Whole(ctx, tmp, info.Bytes, func(err error, wait time.Duration) {
+			// Also with --json: it can be minutes.
+			_, _ = fmt.Fprintf(env.Err, "eve: the upload broke off (%v); trying again in %s, sending all %s again unless the server has it\n",
+				cause(err), wait, sizeguard.FormatBytes(info.Bytes))
+		}); err != nil {
 			return api.JobSource{}, err
 		}
+	}
+	if err := (source.Manifest{SHA256: info.SHA256, Entries: info.Entries, Refused: last.base.Refused}).Save(last.path); err != nil {
+		_, _ = fmt.Fprintln(env.Err, "eve: could not record this upload, so the next one will be a full one:", err)
 	}
 	src := api.JobSource{SHA256: info.SHA256, Stats: info.Stats, AcceptedSize: accept}
 	if commit, branch, dirty, ok := source.GitInfo(root); ok {
 		src.Commit, src.Branch, src.Dirty = commit, branch, dirty
 	}
 	return src, nil
+}
+
+// cause is what broke the connection, without the hint about the build Mac and the request's URL.
+func cause(err error) error {
+	var un *client.ErrUnreachable
+	if errors.As(err, &un) {
+		err = un.Err
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return err
 }
 
 func sourceFiles(fs []source.File) []sizeguard.SourceFile {

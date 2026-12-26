@@ -59,9 +59,10 @@ func serveCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			httpSrv := &http.Server{Handler: sys.Server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			ctx, cancel := context.WithCancel(cmd.Context())
 			defer cancel()
+			sys.Server.Stopping = ctx.Done()
+			httpSrv := &http.Server{Handler: sys.Server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			errc := make(chan error, 3)
 			queueDone := make(chan struct{})
 			go func() { errc <- sys.Queue.Run(ctx); close(queueDone) }()
@@ -315,7 +316,12 @@ func ascFromConfig(cfg *config.Server) (*asc.Client, error) {
 	if cfg.ASC.KeyID == "" {
 		return nil, nil
 	}
-	return asc.New(cfg.ASC)
+	c, err := asc.New(cfg.ASC)
+	if err != nil {
+		return nil, err
+	}
+	c.MarkDir = cfg.DataDir
+	return c, nil
 }
 
 var _ notify.Outbox = outboxAdapter{}

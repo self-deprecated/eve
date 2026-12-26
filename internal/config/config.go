@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -36,6 +37,20 @@ type Server struct {
 	// Slots is how many jobs run at once (default 2). Each has its own derived data and Simulator;
 	// the paired iPhone is still one job at a time (docs/design.md §5.6).
 	Slots int `yaml:"slots"`
+	// DerivedDirs is how many derived data directories an app's checks, or its device builds, may
+	// have, so that checkouts taking turns each find their last build (default 4; at least slots).
+	DerivedDirs int `yaml:"derivedDirs"`
+	// Incremental lets check and device builds reuse what the slot's last build of the app compiled
+	// (default true); an app's own setting wins (docs/design.md §5.6).
+	Incremental *bool `yaml:"incremental"`
+}
+
+// IncrementalFor reports whether builds of app may reuse earlier ones.
+func (s *Server) IncrementalFor(app string) bool {
+	if a, ok := s.AppFor(app); ok && a.Incremental != nil {
+		return *a.Incremental
+	}
+	return s.Incremental == nil || *s.Incremental
 }
 
 // JobSlots is how many jobs run at once.
@@ -44,6 +59,14 @@ func (s *Server) JobSlots() int {
 		return 2
 	}
 	return s.Slots
+}
+
+// DerivedLimit is how many derived data directories an app and verb may have.
+func (s *Server) DerivedLimit() int {
+	if s.DerivedDirs == 0 {
+		return max(4, s.JobSlots())
+	}
+	return max(s.DerivedDirs, s.JobSlots())
 }
 
 // SimulatorSettings applies only to devices created and recorded by this Eve installation.
@@ -144,6 +167,8 @@ type App struct {
 	AllowExec  bool              `yaml:"allowExec"`
 	SizeGuard  *SizeGuard        `yaml:"sizeGuard"` // overrides the server defaults field by field
 	Device     string            `yaml:"device"`
+	// Incremental overrides the server's setting for this app.
+	Incremental *bool `yaml:"incremental"`
 }
 
 // Export holds ExportOptions that differ per app.
@@ -397,6 +422,9 @@ func (s *Server) Validate() error {
 	if s.Slots < 0 {
 		errs = append(errs, errors.New("slots must be positive (1 runs one job at a time)"))
 	}
+	if s.DerivedDirs < 0 {
+		errs = append(errs, errors.New("derivedDirs must be positive (1 keeps one per slot)"))
+	}
 	if s.Device.PhoneHold() < 0 {
 		errs = append(errs, errors.New("device.hold must be non-negative (0s gives the phone up as soon as a job ends)"))
 	}
@@ -484,6 +512,18 @@ func ClientDir() string {
 	return ExpandHome("~/.config/eve")
 }
 
+// StateDir is where the client keeps what it remembers between runs: $EVE_STATE_DIR, else
+// $XDG_STATE_HOME/eve, else ~/.local/state/eve.
+func StateDir() string {
+	if d := os.Getenv("EVE_STATE_DIR"); d != "" {
+		return d
+	}
+	if x := os.Getenv("XDG_STATE_HOME"); x != "" {
+		return filepath.Join(x, "eve")
+	}
+	return ExpandHome("~/.local/state/eve")
+}
+
 // LoadClient reads client.yml; a missing file yields an empty config.
 func LoadClient() (*Client, error) {
 	var c Client
@@ -514,6 +554,31 @@ type RepoExec struct {
 	// Phone lists repo scripts (paths as typed after `--`, e.g. ios/test-carplay.sh) that use the
 	// paired iPhone. An exec whose command names one runs alone on the phone, like --phone.
 	Phone []string `yaml:"phone"`
+	// SkipPrepare lists commands (as typed after `--`, or just their first words) that need no
+	// generated project, so they run without XcodeGen and pre (docs/design.md §6.6).
+	SkipPrepare []string `yaml:"skipPrepare"`
+}
+
+// SkipsPrepare reports whether command starts with an entry of SkipPrepare, or does so after the
+// program that runs it (bash ios/click.sh). It is stricter than UsesPhone, because skipping by
+// mistake breaks a script, and preparing by mistake only takes longer.
+func (e RepoExec) SkipsPrepare(command []string) bool {
+	for _, entry := range e.SkipPrepare {
+		if startsWith(command, strings.Fields(entry)) {
+			return true
+		}
+		if len(command) > 1 && (path.IsAbs(command[0]) || !strings.Contains(command[0], "/")) &&
+			startsWith(command[1:], strings.Fields(entry)) {
+			return true
+		}
+	}
+	return false
+}
+
+// startsWith reports whether command's first words are words; a leading ./ makes no difference.
+func startsWith(command, words []string) bool {
+	return len(words) > 0 && len(command) >= len(words) && path.Clean(command[0]) == path.Clean(words[0]) &&
+		slices.Equal(command[1:len(words)], words[1:])
 }
 
 // UsesPhone reports whether command names one of the scripts in Phone.
@@ -541,11 +606,14 @@ type RepoProject struct {
 type RepoCheck struct {
 	Test      bool   `yaml:"test"`
 	Simulator string `yaml:"simulator"` // device type name, e.g. "iPhone 17 Pro"; default: the newest Pro
+	// AllArchs makes a check without tests build for Intel Simulators too, not only for the build
+	// Mac's own architecture.
+	AllArchs bool `yaml:"allArchs"`
 	// Groups split the scheme's tests. "default" always runs; the others run when a submit asks
 	// for them (--tests ui). Without groups a check runs every test in the scheme.
 	Groups map[string]TestGroup `yaml:"groups"`
-	// Reuse lets a check join a running check of the same tree from another workspace
-	// (default true; --reuse and --no-reuse override it per submit).
+	// Reuse lets a check join another workspace's running check of the same tree, or reuse one
+	// that passed (default true; --reuse and --no-reuse override it per submit).
 	Reuse *bool `yaml:"reuse"`
 }
 
@@ -565,7 +633,8 @@ const AllTestGroups = "all"
 
 var groupName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// ReuseOrDefault reports whether checks may join a running check of the same tree.
+// ReuseOrDefault reports whether checks may join or reuse another workspace's check of the same tree.
+
 func (c RepoCheck) ReuseOrDefault() bool { return c.Reuse == nil || *c.Reuse }
 
 // TestGroupNames returns the groups a check runs, in order: "default" first, then the requested

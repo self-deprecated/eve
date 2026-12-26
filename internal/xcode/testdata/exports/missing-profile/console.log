@@ -1,0 +1,5 @@
+2026-12-26 10:21:32.668 xcodebuild[1783:8795] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_10-21-32.667.xcdistributionlogs".
+error: exportArchive No "iOS App Store" profiles for team 'ABCDE12345' matching 'No Such Profile' are installed.
+
+** EXPORT FAILED **
+

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -143,6 +144,13 @@ var migrations = []string{
 	`ALTER TABLE simulators ADD COLUMN warm TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE simulators ADD COLUMN uses INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE simulators ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0`,
+	// List without an app. DESC, so jobs created in the same millisecond list in insertion order,
+	// as with jobs_app.
+	`CREATE INDEX jobs_created ON jobs(created_at DESC)`,
+	// Unfinished. SQLite uses it only while the query's condition matches this one (terminalList).
+	`CREATE INDEX jobs_unfinished ON jobs(created_at) WHERE state NOT IN
+		('succeeded','failed','rejected','needs_human','unavailable','cancelled','interrupted')`,
+	`CREATE INDEX outbox_job ON outbox(job_id)`, // OutboxForJob; an index ends in the rowid, here id
 	// warm outlives the sharing here: it says which device the last checks used.
 	`ALTER TABLE simulators ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
 	`UPDATE simulators SET kind=warm`,
@@ -163,14 +171,32 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	for i := v; i < len(migrations); i++ {
-		if _, err := s.db.ExecContext(ctx, migrations[i]); err != nil {
+		if err := s.applyMigration(ctx, i); err != nil {
 			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE schema_version SET v = ?`, i+1); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+// applyMigration runs migrations[i] and records it in one transaction, so a crash leaves neither.
+// Recording it first takes the write lock: if another process migrated meanwhile, nothing matches.
+func (s *Store) applyMigration(ctx context.Context, i int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE schema_version SET v = ? WHERE v = ?`, i+1, i)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Job is a row of the jobs table.
@@ -208,6 +234,28 @@ type Job struct {
 	UpdatedAt  time.Time
 	StartedAt  time.Time
 	FinishedAt time.Time
+}
+
+// RecordSource copies the request's source description into the result.
+func (j *Job) RecordSource() {
+	s := j.Request.Source
+	j.Result.Source = api.SourceInfo{
+		SHA256: s.SHA256, Path: s.Path, Commit: s.Commit, Branch: s.Branch, Dirty: s.Dirty,
+		Workspace: s.WorkspaceLabel, Files: s.Stats.Files, Bytes: s.Stats.Bytes,
+	}
+}
+
+// CheckFingerprint identifies a check by its app, uploaded tree and test groups
+// (docs/design.md §21); empty for other verbs and in-place path builds.
+func CheckFingerprint(req api.JobRequest) string {
+	if req.Verb != api.VerbCheck || req.Source.SHA256 == "" {
+		return ""
+	}
+	groups := slices.Clone(req.Options.Tests)
+	slices.Sort(groups)
+	groups = slices.Compact(groups)
+	sum := sha256.Sum256([]byte(strings.Join([]string{req.App, string(req.Verb), req.Source.SHA256, strings.Join(groups, ",")}, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 // NewJobID returns a sortable, unique job id.
@@ -324,7 +372,9 @@ func (s *Store) Supersedable(ctx context.Context, app, workspace, exceptID strin
 	if workspace == "" {
 		return nil, nil
 	}
-	return listJobs(ctx, s.db, `app = ? AND verb = ? AND workspace = ? AND state = ? AND shared = 0 AND id != ? ORDER BY created_at ASC`,
+	// The + keeps SQLite off jobs_app, which would read the app's whole history; few jobs are queued.
+	// rowid DESC is the order jobs_app gave jobs created in the same millisecond.
+	return listJobs(ctx, s.db, `+app = ? AND verb = ? AND workspace = ? AND state = ? AND shared = 0 AND id != ? ORDER BY created_at ASC, rowid DESC`,
 		app, string(api.VerbCheck), workspace, string(api.StateQueued), exceptID)
 }
 
@@ -371,6 +421,15 @@ func (s *Store) FinishedAt(ctx context.Context, ids []string) (map[string]time.T
 		}
 	}
 	return out, rows.Err()
+}
+
+// FinishedSince reports whether a job of app and verb from workspace, created after t, ran to a
+// result.
+func (s *Store) FinishedSince(ctx context.Context, app string, verb api.Verb, workspace string, t time.Time) (bool, error) {
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE app = ? AND created_at > ? AND verb = ? AND workspace = ?
+		AND state IN (?, ?))`, app, ms(t), string(verb), workspace, string(api.StateSucceeded), string(api.StateFailed)).Scan(&ok)
+	return ok, err
 }
 
 // BaselineJobs returns the ids of the jobs whose bundle manifests are an app's size baseline.
@@ -560,9 +619,31 @@ type OutboxRow struct {
 	CreatedAt     time.Time
 }
 
-// OutboxDue returns pending deliveries whose next attempt is due.
-func (s *Store) OutboxDue(ctx context.Context, now time.Time, limit int) ([]OutboxRow, error) {
-	return s.outbox(ctx, `status = 'pending' AND next_at <= ? ORDER BY next_at LIMIT ?`, ms(now), limit)
+// outboxHost is the target address up to its path: https://host:port. Position 9 is past the "//"
+// of http and https alike.
+const outboxHost = `substr(target_address, 1, 7 + instr(substr(target_address, 9) || '/', '/'))`
+
+// OutboxDueHosts returns the hosts that have pending deliveries whose next attempt is due.
+func (s *Store) OutboxDueHosts(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+outboxHost+` FROM outbox WHERE status = 'pending' AND next_at <= ?`, ms(now))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// OutboxDue returns a host's pending deliveries whose next attempt is due, oldest first.
+func (s *Store) OutboxDue(ctx context.Context, host string, now time.Time, limit int) ([]OutboxRow, error) {
+	return s.outbox(ctx, `status = 'pending' AND next_at <= ? AND `+outboxHost+` = ? ORDER BY next_at, id LIMIT ?`, ms(now), host, limit)
 }
 
 // OutboxForJob returns all deliveries of a job.

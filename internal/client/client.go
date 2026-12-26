@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -26,6 +28,8 @@ type Client struct {
 	BaseURL string
 	Token   string
 	HTTP    *http.Client
+
+	fresh atomic.Pointer[http.Client] // replaces HTTP after an upload got stuck
 }
 
 // LocalServer is the server's default loopback address on the build host.
@@ -74,6 +78,13 @@ func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 0}}
 }
 
+func (c *Client) http() *http.Client {
+	if h := c.fresh.Load(); h != nil {
+		return h
+	}
+	return c.HTTP
+}
+
 // APIError is a non-2xx response.
 type APIError struct {
 	Status int
@@ -105,7 +116,7 @@ func (c *Client) req(ctx context.Context, method, path string, body io.Reader, c
 	if contentType != "" {
 		r.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -150,10 +161,6 @@ func decode(resp *http.Response, out any) error {
 	if out == nil {
 		return nil
 	}
-	if s, ok := out.(*string); ok {
-		*s = string(b)
-		return nil
-	}
 	return json.Unmarshal(b, out)
 }
 
@@ -164,16 +171,17 @@ func (c *Client) Version(ctx context.Context) (api.VersionInfo, error) {
 	return v, err
 }
 
-// CheckServer fails when the server is older than this client needs (api.APILevel).
-func (c *Client) CheckServer(ctx context.Context) error {
+// CheckServer returns the server's version, or fails when the server is older than this client
+// needs (api.APILevel).
+func (c *Client) CheckServer(ctx context.Context) (api.VersionInfo, error) {
 	v, err := c.Version(ctx)
 	if err != nil {
-		return err
+		return v, err
 	}
 	if v.API < api.APILevel {
-		return fmt.Errorf("the eve server at %s is older than this client (API level %d, needs %d): update it (on the build Mac)", c.BaseURL, v.API, api.APILevel)
+		return v, fmt.Errorf("the eve server at %s is older than this client (API level %d, needs %d): update it (on the build Mac)", c.BaseURL, v.API, api.APILevel)
 	}
-	return nil
+	return v, nil
 }
 
 // HasSource reports whether the server already has an upload with this digest.
@@ -182,6 +190,9 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 	defer cancel()
 	resp, err := c.req(cctx, "HEAD", "/v1/sources/"+sha, nil, "")
 	if err != nil {
+		if ctx.Err() == nil && cctx.Err() != nil {
+			err = &ErrUnreachable{errors.New("no answer for 30s")}
+		}
 		return false, err
 	}
 	_ = resp.Body.Close()
@@ -192,23 +203,6 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 		return false, nil
 	}
 	return false, &APIError{Status: resp.StatusCode, Msg: "checking source"}
-}
-
-// PutSource uploads a packed source archive.
-func (c *Client) PutSource(ctx context.Context, sha string, r io.Reader, size int64) error {
-	req, err := http.NewRequestWithContext(ctx, "PUT", c.BaseURL+"/v1/sources/"+sha, r)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("Content-Type", "application/zstd")
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return &ErrUnreachable{err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	return decode(resp, nil)
 }
 
 // Submit creates a job.
@@ -239,8 +233,13 @@ func (c *Client) Jobs(ctx context.Context, app string, limit int) ([]api.Result,
 	return out, err
 }
 
-// Log returns a phase's log; errorsOnly asks the server for the relevant lines only.
-func (c *Client) Log(ctx context.Context, id, phase string, errorsOnly bool, tail int) (string, error) {
+// logIdle is how long Log waits for the server's next bytes (shortened in tests).
+var logIdle = time.Minute
+
+// Log copies a phase's log to w as it arrives; errorsOnly asks the server for the relevant lines
+// only. It may take as long as it needs while bytes keep coming. A log that is cut short is an
+// error, after w got the part that arrived.
+func (c *Client) Log(ctx context.Context, w io.Writer, id, phase string, errorsOnly bool, tail int) error {
 	q := url.Values{}
 	if errorsOnly {
 		q.Set("errors", "1")
@@ -248,9 +247,52 @@ func (c *Client) Log(ctx context.Context, id, phase string, errorsOnly bool, tai
 	if tail > 0 {
 		q.Set("tail", strconv.Itoa(tail))
 	}
-	var s string
-	err := c.doJSON(ctx, "GET", "/v1/jobs/"+url.PathEscape(id)+"/logs/"+url.PathEscape(phase)+"?"+q.Encode(), nil, &s)
-	return s, err
+	cctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(logIdle, func() { cancel(fmt.Errorf("no data for %s", logIdle)) })
+	defer idle.Stop()
+	resp, err := c.req(cctx, "GET", "/v1/jobs/"+url.PathEscape(id)+"/logs/"+url.PathEscape(phase)+"?"+q.Encode(), nil, "")
+	if err != nil {
+		if ctx.Err() == nil && cctx.Err() != nil {
+			return &ErrUnreachable{context.Cause(cctx)}
+		}
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return decode(resp, nil)
+	}
+	body := &idleReader{r: resp.Body, idle: idle}
+	n, err := io.Copy(w, body)
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case body.err == nil:
+		return err // w failed, not the server
+	case cctx.Err() != nil:
+		err = context.Cause(cctx)
+	}
+	return fmt.Errorf("log cut short after %d bytes: %w", n, &ErrUnreachable{err})
+}
+
+// idleReader runs the idle timer only while it waits for r, so a reader of the output that
+// pauses (a pager) is not taken for a stalled server. err is the error that ended r, if any.
+type idleReader struct {
+	r    io.Reader
+	idle *time.Timer
+	err  error
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	r.idle.Reset(logIdle)
+	n, err := r.r.Read(p)
+	r.idle.Stop()
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+	return n, err
 }
 
 // Artifact opens one of an exec job's artifacts. A directory (a name ending in "/") arrives as a
@@ -373,18 +415,16 @@ type WaitOptions struct {
 
 // Wait follows a job's events until it is terminal or awaiting confirmation and returns the
 // final result document. It never gives up while the server is merely unreachable or
-// restarting: it reconnects with Last-Event-ID, so events are neither lost nor repeated. It
-// stops on answers that will not change (bad token, unknown job) and when ctx ends; everything,
-// including the final result fetch, stays within ctx's deadline. On a deadline it returns the
-// last state it saw with ctx.Err().
+// restarting, or the connection goes silent: it reconnects with Last-Event-ID, so events are
+// neither lost nor repeated. It stops on answers that will not change (bad token, unknown job)
+// and when ctx ends; everything, including the final result fetch, stays within ctx's deadline.
+// On a deadline it returns the last state it saw with ctx.Err().
 func (c *Client) Wait(ctx context.Context, id string, o WaitOptions) (api.Result, error) {
 	var last int64
 	lastState := api.State("")
-	backoff := time.Second
+	var retry backoff
 	for {
-		connected := false
-		stop, err := c.follow(ctx, id, &last, func(ev api.Event) {
-			connected = true
+		stop, healthy, err := c.follow(ctx, id, &last, func(ev api.Event) {
 			if ev.Kind == api.EventTransition {
 				lastState = ev.State
 			}
@@ -410,25 +450,28 @@ func (c *Client) Wait(ctx context.Context, id string, o WaitOptions) (api.Result
 		if permanent(err) {
 			return api.Result{}, err
 		}
-		if connected {
-			backoff = time.Second
+		if healthy {
+			retry = backoff{}
 		}
+		delay := retry.next()
 		if o.OnReconnect != nil {
-			o.OnReconnect(err, backoff)
+			o.OnReconnect(err, delay)
 		}
 		select {
 		case <-ctx.Done():
 			return api.Result{ID: id, Outcome: lastState}, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(delay):
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		if errors.Is(err, errSilent) {
+			c.http().CloseIdleConnections() // or HTTP/2 would send the next request down the dead connection
+		}
 	}
 }
 
 // finalResult fetches the current result document, retrying while the server is unreachable,
 // within ctx.
 func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error) {
-	backoff := time.Second
+	var retry backoff
 	for {
 		r, err := c.Job(ctx, id)
 		if err == nil || permanent(err) {
@@ -440,10 +483,67 @@ func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error)
 		select {
 		case <-ctx.Done():
 			return r, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(retry.next()):
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.http().CloseIdleConnections() // as in Wait: the connection went silent
+		}
 	}
+}
+
+const (
+	// silenceLimit is three missed heartbeats (the server sends one every 15 s). It applies once
+	// a connection has delivered a heartbeat on time. Until then, and for good behind a proxy
+	// that buffers them, silence proves little and unprovenLimit applies; it also covers
+	// connecting and the response headers.
+	silenceLimit  = 45 * time.Second
+	unprovenLimit = 10 * time.Minute
+	// healthyAfter is how long a stream must last for the next retries to be quick again, so a
+	// server that accepts and drops every connection still sees the backoff grow.
+	healthyAfter = 15 * time.Second
+	quickRetries = 3
+	quickRetry   = 50 * time.Millisecond
+	maxRetry     = 30 * time.Second
+)
+
+// errSilent ends a stream on which nothing, not even a heartbeat, arrived for too long.
+var errSilent = errors.New("the connection went silent")
+
+// backoff yields retry delays: quickRetries short ones, then 1 s doubling to maxRetry. Up to a
+// quarter is added at random so that clients dropped together do not return together. The zero
+// value is ready.
+type backoff struct {
+	quick int
+	step  time.Duration
+}
+
+func (b *backoff) next() time.Duration {
+	d := quickRetry
+	if b.quick < quickRetries {
+		b.quick++
+	} else {
+		b.step = min(max(b.step*2, time.Second), maxRetry)
+		d = b.step
+	}
+	return (d + rand.N(d/4)).Round(time.Millisecond)
+}
+
+// onTime reports whether a heartbeat that came gap after the bytes before it was sent just then,
+// not held back and delivered in a batch.
+func onTime(gap time.Duration) bool { return gap >= 10*time.Second && gap <= 20*time.Second }
+
+// aliveReader calls alive whenever bytes arrive.
+type aliveReader struct {
+	r     io.Reader
+	alive func()
+}
+
+func (a aliveReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.alive()
+	}
+	return n, err
 }
 
 // permanent reports whether retrying cannot help: the server answered with a client error
@@ -455,31 +555,50 @@ func permanent(err error) bool {
 }
 
 // follow reads one SSE connection. It reports done when a terminal or awaiting_confirmation
-// event arrived.
-func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent func(api.Event)) (bool, error) {
+// event arrived, and healthy when the connection brought a new event or lasted healthyAfter.
+func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent func(api.Event)) (done, healthy bool, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer func() {
+		if !done && context.Cause(ctx) == errSilent {
+			err = &ErrUnreachable{errSilent}
+		}
+	}()
+	silence := time.AfterFunc(unprovenLimit, func() { cancel(errSilent) })
+	defer silence.Stop()
 	r, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/v1/jobs/"+url.PathEscape(id)+"/events", nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	r.Header.Set("Authorization", "Bearer "+c.Token)
 	r.Header.Set("Accept", "text/event-stream")
 	if *last > 0 {
 		r.Header.Set("Last-Event-ID", strconv.FormatInt(*last, 10))
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
-		return false, &ErrUnreachable{err}
+		return false, false, &ErrUnreachable{err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return false, decode(resp, nil)
+		return false, false, decode(resp, nil)
 	}
-	sc := bufio.NewScanner(resp.Body)
+	opened, first := time.Now(), *last
+	defer func() { healthy = *last > first || time.Since(opened) >= healthyAfter }()
+	limit, heard, gap := unprovenLimit, opened, time.Duration(0)
+	silence.Reset(limit)
+	sc := bufio.NewScanner(aliveReader{resp.Body, func() {
+		gap, heard = time.Since(heard), time.Now()
+		silence.Reset(limit)
+	}})
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var data strings.Builder
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
+		case strings.HasPrefix(line, ":") && onTime(gap):
+			limit = silenceLimit
+			silence.Reset(limit)
 		case strings.HasPrefix(line, "data: "):
 			data.WriteString(strings.TrimPrefix(line, "data: "))
 		case line == "" && data.Len() > 0:
@@ -490,16 +609,16 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 					onEvent(ev)
 				}
 				if ev.Kind == api.EventTransition && (ev.State.Terminal() || ev.State == api.StateAwaitingConfirmation) {
-					return true, nil
+					return true, false, nil
 				}
 			}
 			data.Reset()
 		}
 	}
 	if err := sc.Err(); err != nil && ctx.Err() == nil {
-		return false, &ErrUnreachable{err}
+		return false, false, &ErrUnreachable{err}
 	}
 	// The server closes the stream after a terminal event; a clean close without one means the
 	// subscriber fell behind or the server restarted: reconnect.
-	return false, io.ErrUnexpectedEOF
+	return false, false, io.ErrUnexpectedEOF
 }

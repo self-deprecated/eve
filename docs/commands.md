@@ -21,6 +21,15 @@
 
 Every command takes `--json`.
 
+`submit` uploads the whole tree the first time and only what changed after that ("uploading 5 KB
+of changes"). When it can't (the server is older, or removed the previous upload after 7 days
+unused), or when over an eighth of the upload changed, it sends the whole tree again by itself. Deleting `~/.local/state/eve/uploads/` is always
+safe.
+
+An upload that breaks off or gets stuck is sent again by itself, up to three times; stderr says
+why and how much is sent again. A slow one is left alone, however long it takes, but a submit gives
+up after losing 6 minutes without progress.
+
 ## Exit codes
 
 For `eve wait`, `submit --wait` and `run`:
@@ -31,7 +40,7 @@ For `eve wait`, `submit --wait` and `run`:
 | 1 | failed (`failure.class`, `summary`, `hint`, `excerpt`) |
 | 64 | usage, or a verb the server can't run for this app (refused before uploading) |
 | 65 | rejected by Apple |
-| 69 | unavailable: the server or Apple can't be reached, or the server is older than the client |
+| 69 | unavailable: the server or Apple can't be reached, or the server is older than the client. From `eve logs`: also when the log was cut short, after printing the part that came |
 | 75 | still running when `--timeout` elapsed |
 | 76 | confirmation required (size guard) |
 | 78 | needs a human (`human.action`: unlock the phone, sign in to Xcode, accept an agreement, …) |
@@ -93,4 +102,5 @@ top-level directory. Secret material in the bundle always fails the job.
 Jobs, events and notifications are committed atomically in SQLite. A server restart kills orphaned
 builds, then resumes or requeues jobs. An interrupted upload is checked with App Store Connect
 instead of being uploaded twice. `eve wait` reconnects through network drops and server restarts
-without losing events.
+without losing events, usually within a second once the server answers. A connection
+that delivered heartbeats and then nothing for 45 s counts as dead.

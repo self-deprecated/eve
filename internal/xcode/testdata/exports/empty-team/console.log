@@ -1,0 +1,5 @@
+2026-12-26 08:53:21.799 xcodebuild[2186:10002] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_08-53-21.796.xcdistributionlogs".
+error: exportArchive "teamID" should be non-empty
+
+** EXPORT FAILED **
+

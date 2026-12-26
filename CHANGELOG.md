@@ -6,9 +6,53 @@
 - An idle server boots the Simulator the next check will want, or replaces one used for 50
   checks, instead of leaving that to the check. It does so only if a check used one within
   `simulators.prepareWithin` (default 24h; `0s` turns it off), one device at a time, never while a
-  job is queued or running, under memory pressure, on battery or with fewer than 6 cores. A check that arrives meanwhile
-  takes the boot over; any other job stops it.
+  job is queued or running, under memory pressure, on battery or with fewer than 6 cores. A check
+  that arrives meanwhile takes the boot over; any other job stops it.
 - That one device now stays booted for `prepareWithin` after the last check, not 6 h.
+
+### Job lists stay fast as history grows
+- `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
+  instead of reading and sorting every job ever run; a job's deliveries, a new check looking for
+  older ones to replace, and restart recovery no longer read the whole history either. Results and
+  their order are the same. The first start after the update adds the indexes: under a second of
+  CPU for 50,000 jobs. An older `eve` can still open the database.
+- A migration and its schema version now commit together, so an interrupted start or two eves
+  opening an old database at once can no longer leave one that refuses to open.
+
+### Faster `eve pending`
+- `eve pending` asks the server about up to 8 jobs at once instead of one after another, and
+  marks everything it showed as collected in one ledger write instead of one per job. With an
+  unreachable server it gives up after one timeout instead of one per job. The output is the same.
+
+### Large logs
+- The server streams a job's log instead of loading it, and finds `?tail=N` by reading back from
+  the end of the file: `--tail 100` of a 20 MB log allocated 67 MB, now 0.2 MB. A tail after a
+  line over 4 MB returned the wrong lines; it returns the last ones.
+- `eve logs` prints the log as it arrives, however long that takes; it gives up only after a
+  minute without data. It used to stop at 60 s in total with no output, and to cut logs at
+  32 MiB without saying so. A log cut short is now an error (exit 69) after the part that came.
+
+### Compressed responses
+- The server gzips job lists, results, logs, size reports and build lists of 1 KB or more: 4 to 8
+  times fewer bytes. Existing clients already accept it. Requests to a loopback address, events,
+  artifacts and source uploads are answered as before.
+
+### Faster, surer reconnects while waiting
+- `eve wait` and `eve submit --wait` reconnect when a connection that delivered heartbeats goes
+  45 s without any bytes (three missed heartbeats). A connection that died silently used to hang
+  the wait. One that has not yet delivered a heartbeat on time, as behind a proxy that buffers
+  them, gets 10 minutes.
+- The first three retries come within about 60 ms each; then delays grow from 1 s to 30 s as
+  before, now jittered. They start over after any stream that lasted 15 s or brought an event.
+  Drops during a quiet phase used to add up to a 30 s delay after the job had finished.
+- The server answers an event stream at once instead of with its first event or heartbeat, and
+  ends event streams when it stops: a restart with someone waiting no longer takes 10 s, during
+  which new submits were refused. Other requests still get those 10 s to finish.
+
+### Webhooks: a dead host no longer delays the others
+- Notifications go to different hosts side by side, still one at a time and oldest first for one
+  host. Before, each delivery to a host that accepted but never answered held up every other one
+  for 10 s. Retries, backoff and the 24 h limit are unchanged.
 
 ### Queued jobs no longer wait for housekeeping
 - The Simulator sweep and the hourly retention pass run beside the queue instead of in it, so a
@@ -17,7 +61,89 @@
 - Retention looks up only the jobs whose directories still exist, not every job ever finished.
 - A job queued while `eve run` has the build Mac starts within about 0.2 s of its end, not up to 5 s.
 
+### Build-number lookup reads only new builds
+- A TestFlight job read every build the app has in App Store Connect to find the highest build
+  number. Now only the first lookup does; it leaves a mark in the data directory, and later ones
+  read newest uploads first, usually one request. If Apple's total does not match the mark, or
+  the mark is missing or damaged, eve reads every build again.
+- Jobs for apps with more than 10,000 builds no longer fail with `asc.error` at the page cap.
+
+### Ready TestFlight builds are noticed sooner
+- While App Store Connect reports at least half of the key's hourly allowance left, parked jobs
+  are also checked between the regular polls (every 30 s, then 2 min), using at most a twentieth
+  of the hourly limit. With one job parked, eve usually notices a ready build in 10 to 15 s.
+
+### A check that already passed is not run again
+- A `check` of the same tree and test groups as one that passed its tests for another checkout in
+  the last 24 h succeeds at once, with `reused: <job id>` and a note that its tests were not
+  rerun. Xcode, the Simulator runtime and device type, server.yml, the app's secret values and
+  eve's version must all be unchanged; if one can't be read, the check runs. Failed, build-only and
+  all-skipped checks are never reused, and an identical check that fails drops the earlier pass.
+- Submitting again from the same checkout still reruns, and so does `--no-reuse`
+  (`check.reuse: false` in eve.yml). A server restart forgets earlier passes. Older clients and
+  servers keep working.
+
+### Uploads send only what changed
+- After a checkout's first upload, `eve submit` sends the files that changed instead of the whole
+  tree: a one-line edit in a 3,200-file, 75 MB repository is 6 KB instead of 47 MB. The server
+  rebuilds the archive and checks it is byte for byte the one a full upload would have sent;
+  whenever that isn't possible, the client sends everything, as before. Old clients and old
+  servers keep working.
+
+### Uploads survive a bad link
+- `eve submit` no longer hangs when the link goes silent during an upload, and no longer fails when
+  the connection drops or the server restarts: it tries again up to three times, first asking
+  whether the server has the archive after all. It gives up on a connection only after 90 s without
+  progress (2.5 minutes for the server's answer), so slow links still have all the time they need,
+  and loses at most 6 minutes that way in all.
+
+### Incremental check and device builds
+- `check` and `device` compile only what changed since the last build in the same derived data. They
+  used to compile everything, because each job's source had a new path and new file times. Each derived
+  data directory now has one source directory beside it (`derived/<app>/<verb>.work/src`), and a file
+  that is the same byte for byte keeps its time. TestFlight archives still compile everything.
+- Everything compiles again after a build that was cancelled or killed. The derived data is emptied
+  when Xcode, the app's server settings or a secret changed, after a restart, and once a day. A
+  failed incremental build is repeated without the last builds' output unless its errors are all in
+  changed files. Events and an `incremental` note in the result say what happened.
+- `incremental: false` in server.yml, for all apps or for one, turns it off.
+- A job no longer builds in its slot's derived data, but in whichever of the app's free ones was last
+  built from the same checkout, or else last built. No job waits for it.
+- Checkouts of one app that take turns each keep their derived data: up to `derivedDirs` (server.yml,
+  default 4) directories per app and verb. None is added with less than 40 GB free, and the extra ones
+  go after a week unused, or with less than 20 GB free.
+- Script phases see `EVE_JOB`, the job's id.
+- `jobs/<id>/src` no longer exists for `check` and `device`.
+
+### Quick exec commands
+- `exec.skipPrepare` in eve.yml lists commands that need no generated project (a click on the
+  phone, a screenshot). They run as soon as the source is unpacked, without XcodeGen and `pre`,
+  which every exec otherwise repeats. Unlisted commands are prepared as before. Update the server
+  and clients before adding the key: older ones refuse an eve.yml with a key they don't know.
+
+### Uploads unpacked once
+- An upload is unpacked straight into the job's workspace. It used to be unpacked, then copied: a
+  cheap clone on APFS, but every file written twice on other filesystems.
+- A crash while the workspace was being made could leave part of the source, which the resumed job
+  then built. It is now made in `src.tmp` and renamed to `src` once whole. A job an older server
+  left unfinished is resumed from its complete `unpacked` copy.
+- Unpacking reuses one copy buffer instead of allocating one per file.
+
+### Checks without tests build for one architecture
+- On an Apple silicon build Mac, a check without `check.test` builds for arm64 only. It used to
+  compile everything twice, the second time for Intel Simulators. An app with a target that
+  excludes arm64 is built for every architecture, as before; `check.allArchs: true` in eve.yml asks
+  for that directly (it needs a server that knows the key).
+
+### Failed exports reported at once
+- An export that fails with an error eve doesn't know ("No profiles for … were found") no longer
+  waits 10 minutes for App Store Connect, exports again and waits 10 more, holding a slot, when
+  Xcode's own distribution log proves it stopped before the upload step. eve asks Apple once and
+  reports the failure. Anything less certain (a dropped network, a killed tool, a restart, a log
+  that names no step) is reconciled as before.
+
 ### Jobs side by side; the phone one at a time
+
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a
   warm Simulator no running check has, so the warm pool grows to as many as run at once. Exec
@@ -26,7 +152,8 @@
   script listed in eve.yml's `exec.phone` (CarPlay, on-device tests). A phone job waits for the
   phone while others pass it. After one ends, the same checkout keeps the phone for
   `device.hold` (default 5m), so its next phone job (another CarPlay step, a few clicks) goes
-  before other checkouts'; nothing to lock or release.
+  before other checkouts'; nothing to lock or release. After a `device` job, which starts no
+  session, it keeps the phone for a minute at most.
 - The server holds the host lock while any job runs and gives it up when idle, as before, so
   `eve run` and the server never build at once. Simulator cleanup runs while slots are busy and
   leaves running jobs' devices alone.

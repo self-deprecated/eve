@@ -450,3 +450,24 @@ func TestMaintenanceRunsUnderHostLockWithoutQueuedJobs(t *testing.T) {
 		t.Fatal("idle server did not run maintenance")
 	}
 }
+
+func TestReuseLeavesAStartedJobAlone(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "eve.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	q := New(st, t.TempDir(), nil, nil, nil)
+	ctx := context.Background()
+	j, _, _ := st.CreateJob(ctx, store.Job{App: "driver", Verb: api.VerbCheck})
+	if _, _, err := st.Transition(ctx, j.ID, store.Transition{To: api.StatePreparing}); err != nil {
+		t.Fatal(err)
+	}
+	passed := store.Job{ID: "j_passed", Result: api.Result{Tests: &api.Tests{Passed: 1}}}
+	if _, err := q.Reuse(ctx, j.ID, passed); !errors.Is(err, store.ErrStateChanged) {
+		t.Fatal(err)
+	}
+	if got, _ := st.Get(ctx, j.ID); got.State != api.StatePreparing || got.Result.Reused != "" {
+		t.Fatalf("%+v", got)
+	}
+}

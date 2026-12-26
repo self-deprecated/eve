@@ -297,6 +297,36 @@ func TestRepoExecPhoneScripts(t *testing.T) {
 	}
 }
 
+func TestRepoExecSkipsPrepare(t *testing.T) {
+	e := RepoExec{SkipPrepare: []string{"ios/click.sh", "ios/carplay.sh tap", "make shot", ""}}
+	for _, c := range []struct {
+		command string
+		want    bool
+	}{
+		{"ios/click.sh", true},
+		{"./ios/click.sh 10 20", true},
+		{"bash ios/click.sh 10 20", true},
+		{"/bin/zsh ./ios/click.sh", true},
+		{"ios/carplay.sh tap 3", true},
+		{"make shot", true},
+		{"ios/carplay.sh", false},
+		{"ios/carplay.sh build tap", false},
+		{"make", false},
+		{"ios/test-click.sh", false},
+		{"ios/click.sh.old", false},
+		{"ios/build.sh ios/click.sh", false}, // another repo script, which may need the project
+		{"bash -x ios/click.sh", false},
+		{"", false},
+	} {
+		if got := e.SkipsPrepare(strings.Fields(c.command)); got != c.want {
+			t.Errorf("%q: %v", c.command, got)
+		}
+	}
+	if e.SkipsPrepare([]string{"bash", "-c", "ios/build.sh && ios/click.sh"}) {
+		t.Error("a shell command line that only mentions a listed script matched")
+	}
+}
+
 func TestSimulatorBorrowLeaseLimit(t *testing.T) {
 	for _, tc := range []struct {
 		setting string
@@ -417,5 +447,28 @@ func TestOtherApps(t *testing.T) {
 	}
 	if _, err := LoadServer(writeFile(t, dir, "server.yml", "team: T\notherApps: {bundleId: \"x.{app}\"}\n")); err != nil {
 		t.Errorf("settings without allow are inert: %v", err)
+	}
+}
+
+func TestIncrementalFor(t *testing.T) {
+	on, off := true, false
+	s := Server{Apps: map[string]App{"a": {}, "on": {Incremental: &on}, "off": {Incremental: &off}}}
+	if !s.IncrementalFor("a") || !s.IncrementalFor("on") || s.IncrementalFor("off") {
+		t.Error("on by default, off per app")
+	}
+	s.Incremental = &off
+	if s.IncrementalFor("a") || !s.IncrementalFor("on") {
+		t.Error("an app's own setting wins over the server's")
+	}
+}
+
+func TestDerivedLimit(t *testing.T) {
+	for _, tc := range []struct{ dirs, slots, want int }{{0, 0, 4}, {0, 6, 6}, {1, 0, 2}, {8, 2, 8}} {
+		if got := (&Server{DerivedDirs: tc.dirs, Slots: tc.slots}).DerivedLimit(); got != tc.want {
+			t.Errorf("derivedDirs %d, slots %d: %d, want %d", tc.dirs, tc.slots, got, tc.want)
+		}
+	}
+	if err := (&Server{DerivedDirs: -1}).Validate(); err == nil || !strings.Contains(err.Error(), "derivedDirs") {
+		t.Errorf("a negative limit: %v", err)
 	}
 }

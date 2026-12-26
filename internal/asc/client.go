@@ -50,6 +50,9 @@ type Client struct {
 	// Backoff is the first retry delay, doubled per attempt unless Retry-After says otherwise;
 	// 0 means 2 s.
 	Backoff time.Duration
+	// MarkDir is where LatestBuildNumber remembers what it has read; empty means it reads every
+	// build each time.
+	MarkDir string
 
 	// sleep waits between retries and polls; tests replace it.
 	sleep func(ctx context.Context, d time.Duration) error
@@ -57,6 +60,7 @@ type Client struct {
 	mu     sync.Mutex
 	tok    string
 	tokExp time.Time
+	rate   Rate
 }
 
 // New builds a client from the server's ASC key configuration, loading the .p8 key.
@@ -140,6 +144,11 @@ type document struct {
 	Links    struct {
 		Next string `json:"next"`
 	} `json:"links"`
+	Meta struct {
+		Paging struct {
+			Total int `json:"total"`
+		} `json:"paging"`
+	} `json:"meta"`
 }
 
 // list decodes data as an array of resources.
@@ -178,7 +187,12 @@ func (c *Client) get(ctx context.Context, path string) (*document, error) {
 // getAll follows links.next from path, calling fn per page until it returns stop or the pages
 // run out. Next links must stay on BaseURL so the token never leaves App Store Connect.
 func (c *Client) getAll(ctx context.Context, path string, fn func(*document) (stop bool, err error)) error {
-	for range maxPages {
+	return c.getPages(ctx, path, maxPages, fn)
+}
+
+// getPages is getAll with a page limit of its own; running into it is an error.
+func (c *Client) getPages(ctx context.Context, path string, limit int, fn func(*document) (stop bool, err error)) error {
+	for range limit {
 		doc, err := c.get(ctx, path)
 		if err != nil {
 			return err
@@ -193,7 +207,7 @@ func (c *Client) getAll(ctx context.Context, path string, fn func(*document) (st
 		}
 		path = next
 	}
-	return fmt.Errorf("asc: more than %d pages from %s", maxPages, path)
+	return fmt.Errorf("asc: more than %d pages from %s", limit, path)
 }
 
 // do sends one request with bounded retries and decodes a JSON response into out (which may
@@ -212,6 +226,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	attempts := c.Attempts
 	if attempts <= 0 {
 		attempts = defaultAttempts
+	}
+	if ctx.Value(singleTry{}) != nil {
+		attempts = 1
 	}
 	backoff := c.Backoff
 	if backoff <= 0 {
@@ -287,6 +304,7 @@ func (c *Client) once(ctx context.Context, method, path string, payload []byte) 
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	c.observe(resp.StatusCode, resp.Header)
 	return resp.StatusCode, resp.Header, data, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,15 +59,21 @@ type Queue struct {
 	Prepare func(context.Context) bool
 	// Slots is how many jobs run at once (at least one).
 	Slots int
+	// DerivedDirs is how many derived data directories an app and verb may have; at least Slots.
+	DerivedDirs int
+	// FreeDisk returns the free bytes on dir's filesystem, if known; nil: never.
+	FreeDisk func(dir string) (uint64, bool)
 	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
-	// goes before other checkouts' (docs/design.md §5.6).
+	// goes before other checkouts' (docs/design.md §5.6). After a device job it is at most
+	// installHold.
 	PhoneHold time.Duration
 
 	kick     chan struct{}
 	mu       sync.Mutex
 	running  map[string]*running // job id → cancel
 	watching map[string]bool
-	slots    []string // job id in each slot, "" when free
+	slots    []string          // job id in each slot, "" when free
+	derived  map[string]string // derived data directory a running job has → the job's checkout
 	phone    phoneUse
 	// sweeping is Maintain, pruning the retention rules (prune.go).
 	sweeping, pruning, preparing chore
@@ -122,6 +129,10 @@ func (q *Queue) prepare(ctx context.Context) {
 	})
 }
 
+// installHold is how long the phone stays with a checkout after a device job: time to see the
+// result and submit an exec for the app just installed. An install by itself starts no session.
+const installHold = time.Minute
+
 // phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
 // ended, until a moment after.
 type phoneUse struct {
@@ -168,6 +179,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
 		OrphanGrace: 20 * time.Second, Slots: 1, maintainEvery: time.Minute,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
+		derived: map[string]string{},
 	}
 }
 
@@ -345,6 +357,7 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	// The list may be stale: the job may have run and ended since (only this goroutine starts
 	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled.
 	cur, err := q.Store.Get(ctx, j.ID)
+	builtLately := err == nil && q.builtLately(ctx, cur)
 	q.mu.Lock()
 	if err != nil || cur.State != api.StateQueued {
 		slots[slot] = ""
@@ -352,37 +365,53 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		return false
 	}
 	if phone {
-		q.phone = phoneUse{busy: true}
+		if q.phone.workspace != j.Workspace {
+			q.phone = phoneUse{}
+		}
+		q.phone.busy = true // what is left of its own checkout's hold still counts afterwards
 	}
+	derived := q.takeDerivedLocked(cur, builtLately)
 	q.mu.Unlock()
 	j = cur
 	q.jobs.Add(1)
 	go func() {
 		defer q.jobs.Done()
-		q.exec(ctx, j, slot)
+		q.exec(ctx, j, derived)
 		q.mu.Lock()
 		q.slots[slot] = ""
 		if phone {
+			held := q.phone.until
 			q.phone = phoneUse{}
 			if j.Workspace != "" && q.PhoneHold > 0 && ctx.Err() == nil {
-				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
-				time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
+				hold := q.PhoneHold
+				if !j.Request.Options.Phone {
+					hold = max(min(hold, installHold), time.Until(held))
+				}
+				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(hold)}
+				time.AfterFunc(hold, q.Kick) // another checkout's phone job may start then
 			}
 		}
 		q.mu.Unlock()
 		q.Kick() // fill the slot straight away
+		q.trimDerived(ctx)
 	}()
 	return true
 }
 
-// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0.
-func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
+// Exec runs one job synchronously on the calling goroutine (`eve run`).
+func (q *Queue) Exec(ctx context.Context, j store.Job) {
+	builtLately := q.builtLately(ctx, j)
+	q.mu.Lock()
+	derived := q.takeDerivedLocked(j, builtLately)
+	q.mu.Unlock()
+	q.exec(ctx, j, derived)
+}
 
-func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
+func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
-	jc.Slot = slot
+	jc.derived = derived
 	q.mu.Lock()
 	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
 	q.mu.Unlock()
@@ -390,6 +419,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 		cancel()
 		q.mu.Lock()
 		delete(q.running, j.ID)
+		delete(q.derived, q.derivedData(j.App, j.Verb, derived))
 		q.mu.Unlock()
 	}()
 	if p == nil {
@@ -595,6 +625,29 @@ func (q *Queue) Supersede(ctx context.Context, id, newer string) error {
 		Mutate:  func(j *store.Job) { j.Result.SupersededBy = newer },
 	})
 	return err
+}
+
+// Reuse ends job id, which must still be queued, on the strength of passed: a finished check of
+// the same tree with the same inputs. The result says that its own tests did not run. It returns
+// store.ErrStateChanged if the job has started or ended.
+func (q *Queue) Reuse(ctx context.Context, id string, passed store.Job) (store.Job, error) {
+	t := passed.Result.Tests
+	what := fmt.Sprintf("%d tests", t.Passed)
+	if len(t.Groups) > 0 {
+		what += " (" + strings.Join(t.Groups, ", ") + ")"
+	}
+	return q.transition(ctx, id, store.Transition{
+		From: api.StateQueued, To: api.StateSucceeded,
+		Message: "tests not rerun: reused " + passed.ID + ", which passed on the same tree",
+		Mutate: func(j *store.Job) {
+			j.RecordSource()
+			j.Result.Reused = passed.ID
+			// No test counts of its own: older clients would show them as this job's.
+			j.Result.Notes = append(j.Result.Notes, api.Note{Kind: "reused", Detail: fmt.Sprintf(
+				"Tests were not rerun. %s passed %s on %s at %s, on this exact tree with the same Xcode, Simulator and server settings. --no-reuse runs them.",
+				passed.ID, what, t.Simulator, passed.FinishedAt.UTC().Format("2006-01-02 15:04 UTC"))})
+		},
+	})
 }
 
 // Recover resolves jobs left unfinished by a previous run: kill orphaned process groups first,

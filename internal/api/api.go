@@ -136,6 +136,9 @@ type BridgeRequest struct {
 type VersionInfo struct {
 	Version string `json:"version"`
 	API     int    `json:"api"`
+	// DeltaFormat is source.DeltaFormat on a server that takes source deltas. A client sends them
+	// only when its own is the same, and whole archives otherwise: no APILevel is involved.
+	DeltaFormat string `json:"deltaFormat,omitempty"`
 }
 
 // Result is the document an agent reads when it is woken (docs/design.md §5.3). Keep it small:
@@ -157,6 +160,9 @@ type Result struct {
 	Artifacts []string    `json:"artifacts,omitempty"`
 	// SupersededBy is the newer check from the same workspace that cancelled this queued one.
 	SupersededBy string `json:"supersededBy,omitempty"`
+	// Reused is the finished check of the same tree and inputs this one succeeded on the strength
+	// of: its own tests did not run.
+	Reused string `json:"reused,omitempty"`
 }
 
 // Tests summarizes a check's test run (docs/design.md §6.5): counts and the first failures, never the
@@ -323,7 +329,7 @@ type JobOptions struct {
 	ExpectSizeChange string   `json:"expectSizeChange,omitempty"`
 	Command          []string `json:"command,omitempty"` // exec
 	Tests            []string `json:"tests,omitempty"`   // check: eve.yml test groups to run besides "default"
-	NoReuse          bool     `json:"noReuse,omitempty"` // check: never join a running check of the same tree
+	NoReuse          bool     `json:"noReuse,omitempty"` // check: never join or reuse another check of the same tree
 	// NoSupersede keeps this workspace's older queued checks instead of cancelling them.
 	NoSupersede bool `json:"noSupersede,omitempty"`
 	// Phone: exec uses the paired iPhone (CarPlay, on-device tests), so it runs alone on it, as a
@@ -342,6 +348,8 @@ type JobCreated struct {
 	State  State `json:"state"`
 	// Superseded lists this workspace's older queued checks that the new one cancelled.
 	Superseded []string `json:"superseded,omitempty"`
+	// Reused is the finished check that stands in for this one, which has already succeeded.
+	Reused string `json:"reused,omitempty"`
 }
 
 // Event is one entry of a job's history, also streamed over SSE.

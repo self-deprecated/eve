@@ -25,6 +25,8 @@ type SimSpec struct {
 	Scheme       string
 	DerivedData  string
 	XCConfig     string
+	Job          string // see jobSetting
+	Arch         string // builds only: the one architecture to build; "" for all of them
 	SimulatorID  string // test runs only
 	ResultBundle string // test runs only
 	// Test selection (test runs only): a test plan, and test identifiers to run only or skip.
@@ -38,6 +40,9 @@ func SimBuildArgs(s SimSpec) []string {
 	args := []string{
 		"build", projectFlag(s.Project), s.Project, "-scheme", s.Scheme, "-configuration", "Debug",
 		"-destination", "generic/platform=iOS Simulator",
+	}
+	if s.Arch != "" {
+		args = append(args, "ARCHS="+s.Arch)
 	}
 	return append(args, s.common()...)
 }
@@ -72,14 +77,24 @@ func (s SimSpec) common() []string {
 	if s.XCConfig != "" {
 		args = append(args, "-xcconfig", s.XCConfig)
 	}
-	return append(args, AdHocSigning...)
+	args = append(args, AdHocSigning...)
+	return append(args, jobSetting(s.Job)...)
+}
+
+// jobSetting names the job in a build setting, which script phases see in their environment. A
+// script whose environment changed runs again. Without it, one that declares outputs but not every
+// file it reads would be skipped, and leave the last job's output, when builds share a source path.
+func jobSetting(job string) []string {
+	if job == "" {
+		return nil
+	}
+	return []string{"EVE_JOB=" + job}
 }
 
 // AdHocSigning signs Simulator builds locally, overriding the project's team and profiles.
 var AdHocSigning = []string{"CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual", "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER="}
 
-// SimulatorBuild runs a Simulator build.
-func (t Tools) SimulatorBuild(ctx context.Context, s SimSpec, log io.Writer) error {
+func (t Tools) simulatorBuild(ctx context.Context, s SimSpec, log io.Writer) error {
 	return t.must(ctx, run.Cmd{Name: "/usr/bin/xcodebuild", Args: SimBuildArgs(s), Dir: s.Dir, Env: t.Env, Stdout: log, Stderr: log}, "xcodebuild build")
 }
 
@@ -100,11 +115,13 @@ type SimDeviceType struct {
 
 // SimRuntime is an installed Simulator runtime.
 type SimRuntime struct {
-	Identifier  string          `json:"identifier"`
-	Platform    string          `json:"platform"`
-	Version     string          `json:"version"`
-	IsAvailable bool            `json:"isAvailable"`
-	DeviceTypes []SimDeviceType `json:"supportedDeviceTypes"`
+	Identifier string `json:"identifier"`
+	Platform   string `json:"platform"`
+	Version    string `json:"version"`
+	// BuildVersion tells two builds of one version apart (betas); Identifier does not.
+	BuildVersion string          `json:"buildversion"`
+	IsAvailable  bool            `json:"isAvailable"`
+	DeviceTypes  []SimDeviceType `json:"supportedDeviceTypes"`
 }
 
 // PickSimulator chooses the newest available iOS runtime and an iPhone it supports: the device

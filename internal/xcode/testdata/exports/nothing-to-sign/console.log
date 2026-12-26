@@ -1,0 +1,6 @@
+2026-12-26 08:53:41.204 xcodebuild[2644:11293] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/xx/xxxx/T/Demo_2026-12-26_08-53-41.201.xcdistributionlogs".
+error: exportArchive The archive contains nothing that can be signed.
+  Verify that your build process has compiled binaries and copied in bundled resources.
+
+** EXPORT FAILED **
+

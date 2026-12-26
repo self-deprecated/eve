@@ -40,6 +40,8 @@ func (f *fakeASC) LatestBuildNumber(ctx context.Context, appID, version string) 
 	return f.latest, f.latest != "", nil
 }
 
+func (f *fakeASC) Rate() asc.Rate { return asc.Rate{} }
+
 func (f *fakeASC) FindBuild(ctx context.Context, appID, version, number string) (*asc.Build, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -6,6 +6,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/asc"
 	"github.com/self-deprecated/eve/internal/config"
+	"github.com/self-deprecated/eve/internal/incremental"
 	"github.com/self-deprecated/eve/internal/queue"
 	"github.com/self-deprecated/eve/internal/run"
 	"github.com/self-deprecated/eve/internal/store"
@@ -33,6 +35,7 @@ type ASC interface {
 	AddBuildToGroup(ctx context.Context, groupID, buildID string) error
 	SetWhatToTest(ctx context.Context, buildID, text string) (string, error)
 	TesterInviteState(ctx context.Context, appID, email string) (asc.TesterInvite, error)
+	Rate() asc.Rate
 }
 
 // Sources materializes a job's source.
@@ -73,6 +76,7 @@ type Deps struct {
 	Sources    Sources
 	Size       SizeGuard
 	Classifier Classifier
+	Reuse      *Reuse // nil: passed checks are not remembered
 	// RedactLog wraps a log file writer so secrets never reach disk (docs/design.md §6.2).
 	RedactLog func(w io.Writer, secrets []string) io.WriteCloser
 	Now       func() time.Time
@@ -141,24 +145,34 @@ type workspace struct {
 	project    string // .xcodeproj or .xcworkspace, relative to projectDir
 	secrets    []string
 	xcconfig   string
+	tree       *incremental.Tree // the source beside the derived data; nil: src is jobs/<id>/src
+	inputs     []byte            // what else the build depends on (tree.Ready)
+	unprepared bool              // exec.skipPrepare: no XcodeGen, no pre, and project is not looked for
 }
 
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
 // generates the project and runs pre (docs/design.md §6.1–§6.2).
 func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
+	return d.prepareAt(jc, xcode.Selected{}, nil)
+}
+
+// prepareAt is prepare for a job that has already read the selected Xcode (it reads what sel lacks)
+// and whose source goes to tree, if there is one, instead of the job's own directory.
+func (d *Deps) prepareAt(jc *queue.JobCtx, sel xcode.Selected, tree *incremental.Tree) (*workspace, error) {
 	j := jc.Job
 	app, ok := d.Config.AppFor(j.App)
 	if !ok {
 		return nil, d.configErr(jc, fmt.Sprintf("app %s is no longer configured on the server", j.App))
 	}
-	ws := &workspace{jc: jc, src: filepath.Join(jc.Dir, "src"), app: app}
+	ws := &workspace{jc: jc, src: filepath.Join(jc.Dir, "src"), app: app, tree: tree}
+	if tree != nil {
+		ws.src = tree.Src
+	}
 	if err := os.MkdirAll(jc.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(ws.src); err != nil {
-		if err := d.materialize(jc, ws.src); err != nil {
-			return nil, err
-		}
+	if err := d.materialize(jc, ws.src); err != nil {
+		return nil, err
 	}
 	repo, err := config.LoadRepo(ws.src)
 	if err != nil {
@@ -172,9 +186,10 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 
 	u, _ := user.Current()
 	home, _ := os.UserHomeDir()
-	devDir, err := xcode.DeveloperDir(jc.Ctx, d.Runner)
-	if err != nil {
-		return nil, d.configErr(jc, "no Xcode selected: "+err.Error())
+	if sel.DeveloperDir == "" {
+		if sel.DeveloperDir, err = xcode.DeveloperDir(jc.Ctx, d.Runner); err != nil {
+			return nil, d.configErr(jc, "no Xcode selected: "+err.Error())
+		}
 	}
 	tmp := filepath.Join(jc.Dir, "tmp")
 	_ = os.MkdirAll(tmp, 0o700)
@@ -182,20 +197,21 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	if u != nil {
 		name = u.Username
 	}
-	ws.env = xcode.ChildEnv(xcode.EnvSpec{Home: home, User: name, TmpDir: tmp, DeveloperDir: devDir, ExtraPath: d.Config.Path})
+	ws.env = xcode.ChildEnv(xcode.EnvSpec{Home: home, User: name, TmpDir: tmp, DeveloperDir: sel.DeveloperDir, ExtraPath: d.Config.Path})
 	ws.tools = xcode.Tools{Runner: d.Runner, Env: ws.env, OnStart: jc.OnStart}
 	if repo.Xcode != "" {
-		v, err := ws.tools.Version(jc.Ctx)
-		if err != nil {
-			return nil, d.configErr(jc, err.Error())
+		if sel.Version == "" {
+			if sel.Version, err = ws.tools.Version(jc.Ctx); err != nil {
+				return nil, d.configErr(jc, err.Error())
+			}
 		}
-		if err := xcode.CheckVersion(v, repo.Xcode); err != nil {
+		if err := xcode.CheckVersion(sel.Version, repo.Xcode); err != nil {
 			return nil, d.configErr(jc, err.Error())
 		}
 	}
 
+	settings := map[string]string{}
 	if len(app.Secrets) > 0 {
-		settings := map[string]string{}
 		for k, ref := range app.Secrets {
 			v, err := config.ResolveSecret(ref)
 			if err != nil {
@@ -208,6 +224,22 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 		if err := xcode.WriteXCConfig(ws.xcconfig, settings); err != nil {
 			return nil, d.configErr(jc, err.Error())
 		}
+	}
+
+	if tree != nil {
+		var err error
+		if sel.Version == "" {
+			sel.Version, err = ws.tools.Version(jc.Ctx)
+		}
+		if err == nil {
+			ws.inputs, _ = json.Marshal([]any{sel.DeveloperDir, sel.Version, app, settings, d.Config.Path, d.Config.Xcode})
+		}
+	}
+
+	if j.Verb == api.VerbExec && repo.Exec.SkipsPrepare(j.Request.Options.Command) {
+		ws.unprepared = true
+		jc.Note("skipping XcodeGen and pre (exec.skipPrepare in eve.yml)")
+		return ws, nil
 	}
 
 	if repo.Project.Xcodegen != "" {
@@ -249,26 +281,45 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 	return ws, nil
 }
 
+// materialize puts the job's source at dst unless a previous run already did. The tree is built
+// beside dst and renamed, so a crash part-way never leaves a partial dst.
 func (d *Deps) materialize(jc *queue.JobCtx, dst string) error {
+	// Older servers unpacked an upload into "unpacked", then copied it to dst in place: a job they
+	// left may have a partial dst, but unpacked was renamed into place, so it is whole.
+	if unpacked := filepath.Join(jc.Dir, "unpacked"); dirExists(unpacked) {
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		return os.Rename(unpacked, dst)
+	}
+	if dirExists(dst) {
+		return nil
+	}
+	tmp := dst + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
 	req := jc.Job.Request.Source
 	switch {
 	case req.SHA256 != "":
-		unpacked := filepath.Join(jc.Dir, "unpacked")
-		if _, err := os.Stat(unpacked); err != nil {
-			tmp := unpacked + ".tmp"
+		if err := d.Sources.Extract(req.SHA256, tmp); err != nil {
 			_ = os.RemoveAll(tmp)
-			if err := d.Sources.Extract(req.SHA256, tmp); err != nil {
-				return d.configErr(jc, "unpacking the source: "+err.Error())
-			}
-			if err := os.Rename(tmp, unpacked); err != nil {
-				return err
-			}
+			return d.configErr(jc, "unpacking the source: "+err.Error())
 		}
-		return d.Sources.Clone(unpacked, dst)
 	case req.Path != "":
-		return d.Sources.Clone(req.Path, dst)
+		if err := d.Sources.Clone(req.Path, tmp); err != nil {
+			_ = os.RemoveAll(tmp)
+			return err
+		}
+	default:
+		return d.configErr(jc, "the job has no source")
 	}
-	return d.configErr(jc, "the job has no source")
+	return os.Rename(tmp, dst)
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
 }
 
 func findProject(dir string, repo *config.Repo) (string, error) {
