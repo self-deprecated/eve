@@ -93,8 +93,12 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	}
 	r.onSimulator(runtimes, ws.repo.Check.Simulator)
 	lifecycle := simulator.Manager{Store: c.Store, DataDir: c.Config.DataDir, Settings: c.Config.Simulators, Now: c.Now}
+	lifecycle.EnsureCache(jc.Ctx, ws.tools, runtimes, runtime, jc.Note)
 	id, got, err := lifecycle.Warm(jc.Ctx, ws.tools, deviceType, runtime, jc.Job.ID)
 	if err != nil {
+		if missing, lookErr := ws.tools.DyldCacheMissing(jc.Ctx, runtimes, runtime); lookErr == nil && missing {
+			return c.simErr(jc, err, runtime)
+		}
 		return c.simErr(jc, err)
 	}
 	sim := simLabel(deviceType, runtime)
@@ -203,7 +207,8 @@ func (d *Deps) writeLog(ws *workspace, path string, fn func(io.Writer) error) er
 	return runErr
 }
 
-func (c *Check) simErr(jc *queue.JobCtx, err error) error {
+// simErr fails the job. uncached names the runtime if it has no dyld shared cache.
+func (c *Check) simErr(jc *queue.JobCtx, err error, uncached ...string) error {
 	if errors.Is(jc.Ctx.Err(), context.Canceled) {
 		return jc.Ctx.Err()
 	}
@@ -212,6 +217,10 @@ func (c *Check) simErr(jc *queue.JobCtx, err error) error {
 		// Seen when the build Mac was out of memory: first-boot data migration never finished.
 		hint = "The Simulator never finished booting. The build Mac may be short of memory or CoreSimulator stuck; " +
 			"ask the user to check the Mac, then resubmit."
+		if len(uncached) > 0 {
+			hint = "The Simulator never finished booting: its runtime has no dyld shared cache on the build Mac, as after a macOS update. " +
+				"Ask the user to run `xcrun simctl runtime dyld_shared_cache update " + uncached[0] + "` there (a few minutes), then resubmit."
+		}
 	}
 	_ = jc.Fail("simulator.unavailable", "could not get a Simulator: "+err.Error(), hint, nil)
 	return errHandled

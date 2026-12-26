@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Simulators after a macOS update
+- iOS runtimes before 27 need a dyld shared cache that macOS updates and new runtimes leave missing.
+  Without it a Simulator took minutes to boot, or failed the check at the 4-minute limit with a hint
+  about memory. A check now builds the missing cache first and says so; the server does it while
+  idle. If the build fails, the check goes on as before. `eve doctor --host` shows the state, and
+  the hint of a boot that never finished names a missing cache.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for

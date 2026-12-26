@@ -613,6 +613,21 @@ keeps it: the next reset stops what it left running. After 6 h unused the device
 Retired devices join the per-job lifecycle: released, shut down, then deleted (operations).
 Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
 
+Simulator runtimes before iOS 27 also need a **dyld shared cache** that CoreSimulator keeps on the
+Mac per macOS build and runtime build (`/Library/Developer/CoreSimulator/Caches/dyld`). Apple has it
+rebuilt after a macOS update or a runtime install (Xcode 16.2 release notes), and lists a failed first
+boot after a macOS update as a known issue (Xcode 26.1). Booting without it does not build it: every
+process loads iOS for itself, and the 4-minute boot limit may fail. So before a check takes its
+device, eve looks for the files; if they are positively missing it runs `simctl runtime
+dyld_shared_cache update <runtime>`, under a lock, for at most 10 minutes and once per server
+process, and says so in an event. The server also does this at start and hourly while no job is
+queued or running, for the newest iOS, if checks have used Simulators here. A state it cannot tell,
+or a failed build, changes nothing: the check goes on. A device that is already booted gains
+nothing until its next boot. The build comes before the boot, never beside it: on GitHub's Macs
+(December 2026) it took about 3 minutes or less alone, but 12 and 23 with a Simulator of the same runtime
+booting without the cache. A cancelled check leaves it running in CoreSimulator, and the next one
+joins it.
+
 Simulators are named `eve-warm-<job that created it>`; exact UDID ownership is persisted before
 boot. The worker retries pending cleanup after a configurable idle period, with crash leases
 released only after job recovery. Names alone never establish ownership. Timed borrow leases
@@ -757,7 +772,7 @@ explicitly.
   expiry (warn at 30 days), WWDR G3 present, Xcode version and license, **time since the last
   successful signing** (there is no cheap "Xcode account signed in" probe; warn after 14 days),
   ASC key valid and agreements accepted (403 `REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`), devices
-  paired, disk space, Metal toolchain, `/usr/bin/rsync` first.
+  paired, disk space, the newest iOS runtime's dyld shared cache (§6.5), Metal toolchain, `/usr/bin/rsync` first.
 - New-app bootstrap stays a human checklist in `docs/new-app.md` for v1 (all four apps exist).
 
 ## 7. Configuration
