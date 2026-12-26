@@ -441,9 +441,12 @@ func TestShutdownLeavesAPreparedDeviceToTheNextServer(t *testing.T) {
 		if _, err := x.m.WhileIdle(ctx, x.tools, func(string) {}); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
+		if !x.bg[2] {
+			t.Fatal("the boot goes on at normal priority, beside the next server's jobs")
+		}
 		x.prepare()
-		if ds := x.devices(); len(ds) != 2 || ds[1].Warm == "" || x.devs[ds[1].UDID].State != "Booted" {
-			t.Fatalf("%+v", ds)
+		if ds := x.devices(); len(ds) != 2 || ds[1].Warm == "" || x.devs[ds[1].UDID].State != "Booted" || x.bg[2] {
+			t.Fatalf("%+v %v", ds, x.bg)
 		}
 	})
 }

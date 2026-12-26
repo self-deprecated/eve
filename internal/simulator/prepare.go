@@ -212,8 +212,11 @@ func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simula
 	defer func() {
 		stop()
 		<-exited
-		// Whoever has it now. If this fails, the next check does it, or does without the device.
-		_ = tools.SetSimulatorBackground(context.WithoutCancel(ctx), d.UDID, false)
+		// Whoever has it now. If this fails, the next check does it, or does without the device; so
+		// also if the server stops, as the boot may go on beside the next server's jobs.
+		if ctx.Err() == nil {
+			_ = tools.SetSimulatorBackground(ctx, d.UDID, false)
+		}
 	}()
 	look := time.NewTicker(prepareLook)
 	defer look.Stop()

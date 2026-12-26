@@ -144,7 +144,8 @@ func (w *slowSims) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 	return run.Result{}, nil
 }
 
-func simPid(id string) (n int) { _, _ = fmt.Sscanf(id[24:], "%X", &n); return n }
+// simPid is the process of a device; 1 is launchd, the parent of all.
+func simPid(id string) (n int) { _, _ = fmt.Sscanf(id[24:], "%X", &n); return 100 + n }
 
 func (w *slowSims) background(pid int, on bool) error {
 	w.mu.Lock()
