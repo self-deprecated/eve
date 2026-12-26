@@ -450,9 +450,16 @@ func (t *Tree) digest(inputs []byte) string {
 // database identifies the build database as the last build left it, so that a build by anything
 // else (an older eve, a person) shows.
 func database(derived string) string {
-	fi, err := os.Stat(filepath.Join(derived, "Build", "Intermediates.noindex", "XCBuildData", "build.db"))
-	if err != nil {
-		return ""
+	// THROWAWAY EXPERIMENT: an archive keeps its database under ArchiveIntermediates.
+	base := filepath.Join(derived, "Build", "Intermediates.noindex")
+	out := ""
+	for _, pat := range []string{"XCBuildData", "ArchiveIntermediates/*/XCBuildData", "ArchiveIntermediates/*/*/XCBuildData"} {
+		found, _ := filepath.Glob(filepath.Join(base, filepath.FromSlash(pat), "build.db"))
+		for _, p := range found {
+			if fi, err := os.Stat(p); err == nil {
+				out += fmt.Sprintf("%s %d %d;", p, fi.Size(), fi.ModTime().UnixNano())
+			}
+		}
 	}
-	return fmt.Sprintf("%d %d", fi.Size(), fi.ModTime().UnixNano())
+	return out
 }

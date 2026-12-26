@@ -13,6 +13,8 @@ def run(name, inc=True, clean=False):
     if os.path.exists(DATA + "/eve.db"):
         db = sqlite3.connect(DATA + "/eve.db"); db.execute("delete from build_numbers"); db.commit(); db.close()
     r = eve(BIN, CONF, "run", "testflight", SRC, "--build-number", "7", env={"EVE_EXP_INC_ARCHIVE": "1"} if inc else {})
+    if name.endswith("first"): print(sh(f"find {D} -name build.db", quiet=True).stdout, flush=True)
+    if inc and not clean and not name.endswith("first") and "incrementally" not in r.plan: say("NOT INCREMENTAL:", name, r.plan)
     show(name, r, None)
     a = glob.glob(r.dir + "/*.xcarchive")
     if not a or not os.path.exists(a[0] + "/Info.plist"): print("NO ARCHIVE", r.stdout[-2500:], "\n".join(re.findall(r"^.*error:.*$", r.log, re.M)[:15]), flush=True); return None, r
@@ -24,12 +26,13 @@ def verdict(what, a, b):
     c = compare(a, b) if a and b else ["missing"]
     say(f"VERDICT {what}: " + ("IDENTICAL, every byte outside asset catalogue timestamps" if not c else f"{len(c)} differ: " + " || ".join(c[:12])))
 
-if MODE == "timing":
+if MODE in ("today", "reuse"):
     app.generate(); w(SRC + "/eve.yml", "app: demo\nproject: {xcodegen: project.yml, scheme: Demo}\n")
     F, C = "FeatureB/FeatureB010.swift", "Core/Core010.swift"
-    for i in range(3): run(f"today, archive {i+1}, same tree", inc=False)
-    app.edit(F); run("today, one body edit", inc=False)
-    sh(f"rm -rf {D}"); d, _ = run("reusing, first")
+    if MODE == "today":
+        for i in range(3): run(f"today, archive {i+1}, same tree", inc=False)
+        app.edit(F); run("today, one body edit", inc=False); sys.exit()
+    d, _ = run("reusing, first")
     for i in range(3): d2, _ = run(f"reusing, same tree {i+1}")
     verdict("same tree against first", d, d2)
     app.edit(F); d3, _ = run("reusing, body edit in a feature")
@@ -95,6 +98,7 @@ STEPS = [("same tree", lambda: None, "", ""),
  ("asset colour", lambda: sub("Assets.xcassets/Tint.colorset/Contents.json", "0.100", "0.900"), "", ""),
  ("a script's undeclared input", lambda: sub("undeclared.txt", "UND_0001", "UND_0002"), "UND_0002", "UND_0001"),
  ("embedded framework removed", lambda: (sub("project.yml", "{target: Spare}, ", ""), None), "", "SPA_0001"),
+ ("a compile error, then the first tree's app file again", lambda: (sub("App/Main.swift", "Core0.small(", "Core0.smal("), run("reusing: broken"), sub("App/Main.swift", "Core0.smal(", "Core0.small("), sub("App/Main.swift", "APP_0002", "APP_0001")), "APP_0001", "APP_0002"),
  ("build secret", lambda: w(ROOT + "/secret", "SECRET_0002\n"), "SECRET_0002", "SECRET_0001")]
 snaps, res = [], []
 run("reusing, first")
