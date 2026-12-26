@@ -160,6 +160,7 @@ device:
   configuration: Release           # what `eve submit device` builds (default Debug)
 exec:
   phone: [ios/test-carplay.sh]     # scripts that use the paired iPhone: they run alone on it, like --phone
+  skipPrepare: [ios/click.sh]      # commands that need no generated project: run without XcodeGen and pre
 xcode: "26"                        # refuse to build with another Xcode ("26" matches 26.x)
 ```
 
@@ -176,6 +177,15 @@ stays with that checkout for `device.hold`, so a CarPlay run followed by a few c
 interleaved with another checkout's. Exec scripts that drive a Simulator must create their own
 device (by UDID) and use their own ports and derived data, since another job's script may run
 beside them; never `booted`, `shutdown all` or `erase all`.
+
+**Quick exec commands.** Every `exec` job starts from a fresh copy of the repository and runs
+XcodeGen and `pre` first, which can take far longer than the command: a click on the phone, a
+screenshot. List a command under `exec.skipPrepare` if it needs nothing they make, and it starts
+as soon as the source is unpacked. An entry is a command's first words, as typed after `--`:
+`ios/click.sh`, or `ios/carplay.sh tap` to skip for that subcommand only. `bash ios/click.sh`
+matches too; `bash -c "…"` never does. Such a command must not count on the `.xcodeproj`,
+`node_modules`, `Pods` or servers that `pre` starts, and `$EVE_PROJECT_DIR` may not exist.
+Update the server and every client before adding the key: older ones refuse unknown keys.
 
 **Reuse.** A check whose app, uploaded tree and test groups match a check still queued or running
 from another checkout joins that job instead of running again. A checkout resubmitting the same

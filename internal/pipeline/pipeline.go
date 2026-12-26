@@ -141,6 +141,7 @@ type workspace struct {
 	project    string // .xcodeproj or .xcworkspace, relative to projectDir
 	secrets    []string
 	xcconfig   string
+	unprepared bool // exec.skipPrepare: no XcodeGen, no pre, and project is not looked for
 }
 
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
@@ -206,6 +207,12 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 		if err := xcode.WriteXCConfig(ws.xcconfig, settings); err != nil {
 			return nil, d.configErr(jc, err.Error())
 		}
+	}
+
+	if j.Verb == api.VerbExec && repo.Exec.SkipsPrepare(j.Request.Options.Command) {
+		ws.unprepared = true
+		jc.Note("skipping XcodeGen and pre (exec.skipPrepare in eve.yml)")
+		return ws, nil
 	}
 
 	if repo.Project.Xcodegen != "" {

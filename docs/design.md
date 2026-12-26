@@ -520,6 +520,14 @@ and covers ScreenGate's `screenshots.sh` and Lineage's `check-ios.sh`. Artifacts
 result, never inlined. It adds no new trust (§14), so it needs only `allowExec: true` on the app to
 avoid accidents.
 
+A command eve.yml lists under `exec.skipPrepare` runs without XcodeGen and `pre`: a CarPlay
+session is many short commands in a row, and preparing for each took most of its time. The rest
+stays: a fresh copy of the source, the Xcode pin, secrets for redaction. Every other command sees
+a prepared workspace. Eve does not keep a prepared workspace for the next exec instead, because it
+can't tell when that is safe: `pre` may start a server or write outside the workspace, and what it
+builds (SwiftPM's `.build`, Pods) can hold the absolute path of the job it was made in. Reuse
+would need a promise from the repo too, plus kept copies to expire; this promise is simpler.
+
 Artifacts may be directories: ScreenGate's screenshots are `current/` and `mockups/`. Each
 top-level entry of `$EVE_ARTIFACTS` is one artifact (`result.artifacts`, directories with a
 trailing `/`); a directory is served as a tar stream of its directories and regular files.

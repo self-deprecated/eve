@@ -278,6 +278,36 @@ func TestRepoExecPhoneScripts(t *testing.T) {
 	}
 }
 
+func TestRepoExecSkipsPrepare(t *testing.T) {
+	e := RepoExec{SkipPrepare: []string{"ios/click.sh", "ios/carplay.sh tap", "make shot", ""}}
+	for _, c := range []struct {
+		command string
+		want    bool
+	}{
+		{"ios/click.sh", true},
+		{"./ios/click.sh 10 20", true},
+		{"bash ios/click.sh 10 20", true},
+		{"/bin/zsh ./ios/click.sh", true},
+		{"ios/carplay.sh tap 3", true},
+		{"make shot", true},
+		{"ios/carplay.sh", false},
+		{"ios/carplay.sh build tap", false},
+		{"make", false},
+		{"ios/test-click.sh", false},
+		{"ios/click.sh.old", false},
+		{"ios/build.sh ios/click.sh", false}, // another repo script, which may need the project
+		{"bash -x ios/click.sh", false},
+		{"", false},
+	} {
+		if got := e.SkipsPrepare(strings.Fields(c.command)); got != c.want {
+			t.Errorf("%q: %v", c.command, got)
+		}
+	}
+	if e.SkipsPrepare([]string{"bash", "-c", "ios/build.sh && ios/click.sh"}) {
+		t.Error("a shell command line that only mentions a listed script matched")
+	}
+}
+
 func TestSimulatorBorrowLeaseLimit(t *testing.T) {
 	for _, tc := range []struct {
 		setting string

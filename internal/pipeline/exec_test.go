@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -121,5 +122,69 @@ func TestExecNeedsAllowExec(t *testing.T) {
 	}
 	if _, err := f.Find("screenshots.sh"); err == nil {
 		t.Fatal("the command ran without allowExec")
+	}
+}
+
+// TestExecSkipPrepare: a command under exec.skipPrepare runs without XcodeGen and pre, even though
+// the project they make is missing; any other command of the same repo still gets them.
+func TestExecSkipPrepare(t *testing.T) {
+	exit := 0
+	d, q, st, f, repo := newExecHarness(t, true, func(c run.Cmd) (string, int, error) {
+		switch {
+		case c.Name == "/bin/zsh":
+			return "", 0, os.MkdirAll(filepath.Join(c.Dir, "ios", "App.xcworkspace"), 0o755)
+		case strings.HasSuffix(c.Name, ".sh"):
+			return "token s3cret-value\n", exit, nil
+		}
+		return "Xcode 27.0\nBuild version 27A1\n", 0, nil
+	})
+	t.Setenv("EVE_TEST_TOKEN", "s3cret-value")
+	app := d.Config.Apps["screengate"]
+	app.Secrets = map[string]string{"TOKEN": "env:EVE_TEST_TOKEN"}
+	d.Config.Apps["screengate"] = app
+	var redacted []string
+	d.RedactLog = func(w io.Writer, secrets []string) io.WriteCloser {
+		redacted = secrets
+		return nopCloser{w}
+	}
+	yml := func(xcode string) {
+		_ = os.WriteFile(filepath.Join(repo, "eve.yml"), []byte("app: screengate\nxcode: \""+xcode+"\"\n"+
+			"project: {dir: ios, xcworkspace: App.xcworkspace, scheme: App}\npre: [pod install]\n"+
+			"exec: {skipPrepare: [ios/click.sh]}\n"), 0o644)
+	}
+	yml("27")
+
+	got := runExec(t, q, st, repo, "ios/click.sh", "10", "20")
+	if got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if c, err := f.Find("pod install"); err == nil {
+		t.Fatalf("ran %s for a command under skipPrepare", c.String())
+	}
+	if !slices.Contains(redacted, "s3cret-value") {
+		t.Fatal("the app's secrets are not redacted from the log")
+	}
+	events, _ := st.Events(context.Background(), got.ID, 0)
+	if !slices.ContainsFunc(events, func(e api.Event) bool { return strings.Contains(e.Message, "exec.skipPrepare") }) {
+		t.Fatalf("no event says the preparation was skipped: %+v", events)
+	}
+
+	exit = 1
+	got = runExec(t, q, st, repo, "ios/click.sh")
+	if got.Result.Failure == nil || !strings.Contains(got.Result.Failure.Hint, "exec.skipPrepare") {
+		t.Fatalf("%+v: the hint should name the setting", got.Result.Failure)
+	}
+	exit = 0
+
+	if got := runExec(t, q, st, repo, "ios/shots.sh"); got.State != api.StateSucceeded {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+	if _, err := f.Find("pod install"); err != nil {
+		t.Fatal("pre did not run for a command that is not listed")
+	}
+
+	yml("26") // the Xcode pin still holds
+	if got := runExec(t, q, st, repo, "ios/click.sh"); got.State != api.StateFailed || got.Result.Failure.Class != "config" {
+		t.Fatalf("%s %+v", got.State, got.Result.Failure)
 	}
 }
