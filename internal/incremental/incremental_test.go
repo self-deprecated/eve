@@ -831,8 +831,8 @@ func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
 	}
 	// A directory that can't be made is no reason to fail.
 	mustWrite(t, tr.temp()+"x", "")
-	tr.work = tr.temp() + "x"
-	if d := tr.TempDir(); d != "" {
+	blocked := Tree{work: tr.temp() + "x", st: tr.st}
+	if d := blocked.TempDir(); d != "" {
 		t.Errorf("%q can't exist", d)
 	}
 }
