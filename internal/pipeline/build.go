@@ -36,6 +36,7 @@ func (d *Deps) prepareIncremental(jc *queue.JobCtx, verb api.Verb) (ws *workspac
 	if err != nil {
 		return nil, done, fmt.Errorf("opening the source directory of %s: %w", filepath.Base(derived), err)
 	}
+	tree.Checkout = jc.Job.Workspace
 	ws, err = d.prepareAt(jc, tree)
 	return ws, tree.Close, err
 }
