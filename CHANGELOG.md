@@ -10,6 +10,10 @@
   CPU for 50,000 jobs. An older `eve` can still open the database.
 - A migration and its schema version now commit together, so an interrupted start or two eves
   opening an old database at once can no longer leave one that refuses to open.
+### Faster `eve pending`
+- `eve pending` asks the server about up to 8 jobs at once instead of one after another, and
+  marks everything it showed as collected in one ledger write instead of one per job. With an
+  unreachable server it gives up after one timeout instead of one per job. The output is the same.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
