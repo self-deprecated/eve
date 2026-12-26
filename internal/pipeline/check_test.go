@@ -655,7 +655,7 @@ func uncachedMac(t *testing.T, sim *simctlSim) {
 	old := xcode.DyldCaches
 	xcode.DyldCaches = t.TempDir()
 	t.Cleanup(func() { xcode.DyldCaches = old })
-	sim.runtimes = strings.Replace(runtimesJSON, `"version":"26.5",`, `"version":"26.5","buildversion":"23F77","runtimeRoot":"`+t.TempDir()+`",`, 1)
+	sim.runtimes = strings.Replace(runtimesJSON, `"version":"26.5",`, `"version":"26.5","buildversion":"23F77","runtimeRoot":"`+filepath.ToSlash(t.TempDir())+`",`, 1)
 }
 
 func TestCheckBuildsAMissingDyldCacheBeforeItsSimulator(t *testing.T) {

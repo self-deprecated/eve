@@ -36,7 +36,7 @@ func newCacheMac(t *testing.T) (*cacheMac, xcode.Tools, []xcode.SimRuntime) {
 	xcode.DyldCaches = caches
 	t.Cleanup(func() { xcode.DyldCaches = old })
 	c := &cacheMac{list: `{"runtimes":[{"identifier":"` + cacheRuntime + `","platform":"iOS","version":"26.5","buildversion":"23F77",
-		"isAvailable":true,"runtimeRoot":"` + root + `","supportedDeviceTypes":[{"identifier":"iPhone-17-Pro","name":"iPhone 17 Pro","productFamily":"iPhone"}]}]}`}
+		"isAvailable":true,"runtimeRoot":"` + filepath.ToSlash(root) + `","supportedDeviceTypes":[{"identifier":"iPhone-17-Pro","name":"iPhone 17 Pro","productFamily":"iPhone"}]}]}`}
 	runner := runnerFunc(func(ctx context.Context, cmd run.Cmd) (run.Result, error) {
 		line := cmd.Name + " " + strings.Join(cmd.Args, " ")
 		switch {

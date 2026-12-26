@@ -16,7 +16,7 @@ func TestDoctorReportsTheSimulatorCache(t *testing.T) {
 	old := xcode.DyldCaches
 	xcode.DyldCaches = t.TempDir()
 	defer func() { xcode.DyldCaches = old }()
-	list, code := `{"runtimes":[{"identifier":"`+id+`","platform":"iOS","version":"26.5","buildversion":"23F77","isAvailable":true,"runtimeRoot":"`+t.TempDir()+`",
+	list, code := `{"runtimes":[{"identifier":"`+id+`","platform":"iOS","version":"26.5","buildversion":"23F77","isAvailable":true,"runtimeRoot":"`+filepath.ToSlash(t.TempDir())+`",
 		"supportedDeviceTypes":[{"identifier":"iPhone-17-Pro","name":"iPhone 17 Pro","productFamily":"iPhone"}]}]}`, 0
 	s := &System{runner: &run.Fake{Handler: func(c run.Cmd) (string, int, error) {
 		if c.Name == "/usr/bin/sw_vers" {
