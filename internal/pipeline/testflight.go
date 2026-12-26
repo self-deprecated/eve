@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -244,7 +245,9 @@ func (t *Testflight) deliver(jc *queue.JobCtx, ws *workspace, appID, archive str
 		return err
 	}
 	w := t.RedactLog(f, ws.secrets)
-	exportErr := ws.tools.Export(jc.Ctx, archive, options, filepath.Join(jc.Dir, "export"), auth, w)
+	started := t.Now()
+	raw := &rawOutput{} // before redaction, which rewrites paths; it never leaves memory
+	exportErr := ws.tools.Export(jc.Ctx, archive, options, filepath.Join(jc.Dir, "export"), auth, io.MultiWriter(w, raw))
 	_ = w.Close()
 	_ = f.Close()
 	if exportErr == nil {
@@ -267,7 +270,7 @@ func (t *Testflight) deliver(jc *queue.JobCtx, ws *workspace, appID, archive str
 		endWith(jc, f2, human)
 		return errHandled
 	}
-	if first && failed && ee.ExitCode > 0 && f2 != nil && xcode.ExportNeverUploaded(log) && t.unknownToApple(jc, appID) {
+	if first && failed && ee.ExitCode > 0 && f2 != nil && xcode.ExportNeverUploaded(raw.bytes(), started) && t.unknownToApple(jc, appID) {
 		// Xcode's own log shows it stopped before the upload step: nothing to wait for.
 		f2.Log = fmt.Sprintf("eve logs %s --phase delivery --errors", jc.Job.ID)
 		_ = jc.FailWith(f2, nil)
@@ -276,6 +279,23 @@ func (t *Testflight) deliver(jc *queue.JobCtx, ws *workspace, appID, archive str
 	// Ambiguous: maybe it uploaded and the tool lied, maybe the network dropped. Ask Apple.
 	return t.reconcile(jc, ws, appID, archive, retried, f2)
 }
+
+// rawOutput keeps a command's output as printed, or nothing once it is improbably long.
+type rawOutput struct {
+	buf  bytes.Buffer
+	over bool
+}
+
+func (r *rawOutput) Write(p []byte) (int, error) {
+	if r.over = r.over || r.buf.Len()+len(p) > 8<<20; r.over {
+		r.buf = bytes.Buffer{}
+	} else {
+		r.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+func (r *rawOutput) bytes() []byte { return r.buf.Bytes() }
 
 // unknownToApple checks once that App Store Connect shows no trace of the build. Any other
 // answer, or none, leaves the question to reconcile.

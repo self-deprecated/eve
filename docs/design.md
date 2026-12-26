@@ -304,7 +304,8 @@ It is skipped only on proof that the upload step never started (`xcode.ExportNev
 the job's first delivery, xcodebuild itself printed `EXPORT FAILED`, and the
 `.xcdistributionlogs` bundle it names shows exactly one failed step: archive analysis, packaging,
 or signing with only certificate and profile errors. Neither place may show an upload or a network
-error. eve then asks Apple once; any trace of the build, or no answer, reconciles after all.
+error, and the bundle must date from this export. The output is read before redaction, which
+rewrites paths. eve then asks Apple once; any trace of the build, or no answer, reconciles after all.
 
 ### 5.6 Concurrency
 

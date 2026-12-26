@@ -25,6 +25,7 @@ import (
 	"github.com/self-deprecated/eve/internal/asc"
 	"github.com/self-deprecated/eve/internal/classify"
 	"github.com/self-deprecated/eve/internal/config"
+	"github.com/self-deprecated/eve/internal/redact"
 	"github.com/self-deprecated/eve/internal/run"
 	"github.com/self-deprecated/eve/internal/store"
 )
@@ -42,6 +43,8 @@ type export struct {
 	exit    int
 	lands   time.Duration // if set, the upload lands and Apple shows it this long after the export
 	refused bool          // Apple shows the upload as failed
+	old     bool          // the distribution log is from before the export
+	gone    bool          // the distribution log was removed
 }
 
 // apple is App Store Connect: it knows the uploads that landed and counts requests.
@@ -83,15 +86,27 @@ func (realClassifier) Classify(phase api.State, log []byte, exit int, facts map[
 
 func (realClassifier) IsDuplicateUpload(log []byte) bool { return classify.IsDuplicateUpload(log) }
 
+// appSecret is a job's secret that also turns up in the path of the distribution log.
+const appSecret = "Kiosk App"
+
+func tmpDir(env []string) string {
+	for _, kv := range env {
+		if dir, ok := strings.CutPrefix(kv, "TMPDIR="); ok {
+			return dir
+		}
+	}
+	return ""
+}
+
 // deliveryRunner answers like Apple's tools, taking time and dying with its context.
 type deliveryRunner struct {
 	t       *testing.T
 	sim     *xcodeSim
-	dir     string
 	apple   *apple
 	scripts []export // one per attempt; the last repeats
 	exports int
-	uploads int // how many times a build was handed to Apple
+	uploads int    // how many times a build was handed to Apple
+	onFirst func() // called when the first export starts
 }
 
 var bundlePath = regexp.MustCompile(`"[^"\n]*\.xcdistributionlogs"`)
@@ -110,6 +125,9 @@ func (d *deliveryRunner) Run(ctx context.Context, c run.Cmd) (run.Result, error)
 	}
 	s := d.scripts[min(d.exports, len(d.scripts)-1)]
 	d.exports++
+	if d.exports == 1 {
+		d.onFirst()
+	}
 	if s.lands > 0 && len(d.apple.landed) > 0 {
 		// Apple refuses the same build number twice.
 		s = export{console: "ERROR ITMS-90189: Redundant Binary Upload\n** EXPORT FAILED **\n", exit: 70, takes: s.takes}
@@ -129,10 +147,18 @@ func (d *deliveryRunner) Run(ctx context.Context, c run.Cmd) (run.Result, error)
 		if err != nil {
 			d.t.Error(err)
 		}
-		bundle := filepath.Join(d.dir, fmt.Sprintf("Demo-%d.xcdistributionlogs", d.exports))
+		// Under the job's TMPDIR, which is under the home directory: redaction rewrites this path.
+		bundle := filepath.Join(tmpDir(c.Env), fmt.Sprintf("%s me@example.com-%d.xcdistributionlogs", appSecret, d.exports))
+		file := filepath.Join(bundle, "IDEDistribution.verbose.log")
 		if err := errors.Join(os.MkdirAll(bundle, 0o755),
-			os.WriteFile(filepath.Join(bundle, "IDEDistribution.verbose.log"), append(verbose, s.log...), 0o644)); err != nil {
+			os.WriteFile(file, append(verbose, s.log...), 0o644)); err != nil {
 			d.t.Error(err)
+		}
+		if s.old {
+			_ = os.Chtimes(file, time.Time{}, time.Now().Add(-time.Hour))
+		}
+		if s.gone {
+			_ = os.RemoveAll(bundle)
 		}
 		console += string(bundlePath.ReplaceAll(b, []byte(`"`+bundle+`"`)))
 	}
@@ -161,8 +187,8 @@ func (d delivered) String() string {
 		d.state, d.class, d.after.Round(time.Second), d.slot.Round(time.Second), d.requests, d.exports, d.uploads)
 }
 
-// deliverWith runs one job through scripts. tweak, if any, may break things once the first
-// export has started; stopAfter restarts the server that long after it did.
+// deliverWith runs one job through scripts. tweak, if any, may break things as the first
+// export starts; stopAfter restarts the server that long after it did.
 func deliverWith(t *testing.T, scripts []export, tweak func(*apple), stopAfter time.Duration) (res delivered) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -182,9 +208,14 @@ func deliverWith(t *testing.T, scripts []export, tweak func(*apple), stopAfter t
 		}
 		a := &apple{}
 		client.HTTP = &http.Client{Transport: a}
-		r := &deliveryRunner{t: t, sim: h.sim, dir: t.TempDir(), apple: a, scripts: scripts}
+		r := &deliveryRunner{t: t, sim: h.sim, apple: a, scripts: scripts}
 		h.tf.ASC, h.tf.Runner, h.tf.Classifier = client, r, realClassifier{}
 		h.tf.ReconcileWindow, h.tf.ReconcileInterval = 10*time.Minute, 30*time.Second
+		// As in production (cli.assemble), with the data directory under the home directory.
+		home := filepath.Dir(h.q.DataDir)
+		h.tf.RedactLog = func(w io.Writer, secrets []string) io.WriteCloser {
+			return redact.New(redact.Options{Home: home, Secrets: append(secrets, appSecret)}).Writer(w)
+		}
 		app := h.tf.Config.Apps["driver"]
 		app.ASCAppID = "app-1"
 		h.tf.Config.Apps["driver"] = app
@@ -196,21 +227,15 @@ func deliverWith(t *testing.T, scripts []export, tweak func(*apple), stopAfter t
 		exportAt := began.Add(200 * time.Second)
 		exportEnd := exportAt.Add(scripts[0].takes)
 		before := 0
-		go func() {
-			select {
-			case <-time.After(time.Until(exportAt) + 2*time.Second): // the lookup before it takes 300 ms
-			case <-ctx.Done():
-				return
-			}
+		r.onFirst = func() {
 			before = a.requests
 			if tweak != nil {
 				tweak(a)
 			}
 			if stopAfter > 0 {
-				time.Sleep(stopAfter)
-				cancel()
+				time.AfterFunc(stopAfter, cancel)
 			}
-		}()
+		}
 		h.q.Exec(ctx, j)
 		if stopAfter > 0 {
 			// 4242 is the fake process group: don't let Recover look for it.
@@ -221,6 +246,9 @@ func deliverWith(t *testing.T, scripts []export, tweak func(*apple), stopAfter t
 			h.q.Exec(t.Context(), h.get(t, j.ID))
 		}
 		got := h.get(t, j.ID)
+		if b, err := os.ReadFile(filepath.Join(h.q.DataDir, "jobs", j.ID, "logs", "delivery.log")); err != nil || bytes.Contains(b, []byte(home)) || bytes.Contains(b, []byte(appSecret)) {
+			t.Errorf("the stored log is not redacted (%v): %s", err, b)
+		}
 		res = delivered{
 			state: got.State, after: time.Since(exportEnd), slot: time.Since(began),
 			requests: a.requests - before, exports: r.exports, uploads: r.uploads,
@@ -270,6 +298,14 @@ func TestAmbiguousDeliveriesStillReconcile(t *testing.T) {
 	}{
 		"no evidence": {
 			scripts: []export{{console: "error: exportArchive Something new\n" + failed, exit: 70, takes: takes}},
+			state:   api.StateFailed, exports: 2, after: 20 * time.Minute,
+		},
+		"log from an earlier export": {
+			scripts: []export{{fixture: "missing-profile", exit: 70, takes: takes, old: true}},
+			state:   api.StateFailed, exports: 2, after: 20 * time.Minute,
+		},
+		"log gone": {
+			scripts: []export{{fixture: "missing-profile", exit: 70, takes: takes, gone: true}},
 			state:   api.StateFailed, exports: 2, after: 20 * time.Minute,
 		},
 		"no failed step named": {
