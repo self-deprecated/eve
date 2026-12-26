@@ -2,8 +2,12 @@ package incremental
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -241,24 +245,29 @@ func setTimes(cur, prev tree, stamp time.Time) (changed int, err error) {
 	return int(different.Load()), err
 }
 
-// onlyCode reports whether the changed files, which setTimes gave stamp, are all Swift code or in an
-// Xcode project, and no others were added or removed: then no package manifest can come to another
-// result than for prev. Projects don't count because generating one leaves out what xcodebuild added
-// to the last one (Package.resolved), nor does git's index, which looking at a checkout rewrites.
-func onlyCode(cur, prev tree, changed int, stamp time.Time) bool {
-	for rel := range prev.entries {
-		if _, ok := cur.entries[rel]; !ok && !generated(rel) {
-			return false
+// shape stands for the paths and modes in t. Those the last build started from tell whether files were
+// added or removed since; its tree doesn't, because xcodebuild and script phases add to it.
+func (t tree) shape() string {
+	h := sha256.New()
+	for _, rel := range slices.Sorted(maps.Keys(t.entries)) {
+		if !generated(rel) {
+			_, _ = fmt.Fprintf(h, "%q %v\n", rel, t.entries[rel].mode)
 		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// onlyCode reports whether the changed files, which setTimes gave stamp, are all Swift code or
+// generated. If the shape is the same too, no package manifest can come to another result.
+func onlyCode(cur tree, changed int, stamp time.Time) bool {
+	if changed == 0 {
+		return true
 	}
 	harmless := 0
 	for rel, e := range cur.entries {
-		name, skip := filepath.Base(rel), generated(rel)
-		if old, ok := prev.entries[rel]; !skip && (!ok || old.mode != e.mode) {
-			return false
-		}
+		name := filepath.Base(rel)
 		code := filepath.Ext(name) == ".swift" && !strings.HasPrefix(name, "Package")
-		if changed == 0 || !e.mode.IsRegular() || !skip && !code {
+		if !e.mode.IsRegular() || !code && !generated(rel) {
 			continue
 		}
 		if fi, err := os.Lstat(filepath.Join(cur.root, rel)); err == nil && fi.ModTime().Equal(stamp) {
@@ -268,7 +277,8 @@ func onlyCode(cur, prev tree, changed int, stamp time.Time) bool {
 	return harmless == changed
 }
 
-// generated reports whether rel is git's index, or an Xcode project or workspace, or in one.
+// generated reports whether rel is git's index, which looking at a checkout rewrites, or an Xcode
+// project or workspace, or in one. No manifest depends on those.
 func generated(rel string) bool {
 	if filepath.Base(rel) == "index" && filepath.Base(filepath.Dir(rel)) == ".git" {
 		return true

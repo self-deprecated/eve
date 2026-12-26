@@ -408,11 +408,11 @@ with other contents.* Xcode would take such a file for unchanged and pass a chec
    once in a row. Failing tests are not a failing build, and are not repeated.
 
 7. xcodebuild's `TMPDIR` is `<verb>.work/tmp/<name>`, made empty for each job and removed after it.
-   The name stays while only Swift code changes: SwiftPM caches what a package's manifest evaluates
-   to by the environment, and Xcode its build plan too, so a new path costs both again. A manifest
-   may look at files that nothing else says it reads. So any other change in the source (a manifest,
-   any file that is not Swift, a file added or removed), a build that is not incremental and the
-   second build of 6 get a new name. `pre` still has `jobs/<id>/tmp`.
+   The name stays while only Swift code or the generated project changes: with a new path Xcode
+   resolves the packages and plans the build again. A package's manifest may look at files that
+   nothing else says it reads. So any other change in the source (a manifest, any file that is not
+   Swift, a path added or removed since before the last build), a build that is not incremental and
+   the second build of 6 get a new name. `pre` still has `jobs/<id>/tmp`.
 
 The job's event log says for each build how many files changed, or why it was not incremental.
 `incremental: false` in server.yml, or for one app, brings back a source per job. TestFlight archives

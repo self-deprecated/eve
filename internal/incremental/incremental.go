@@ -60,6 +60,7 @@ type state struct {
 	Inputs     string    `json:"inputs"`
 	Checkout   string    `json:"checkout"` // whose tree was built last
 	Temp       string    `json:"temp"`     // the name of xcodebuild's temporary directory: see TempDir
+	Shape      string    `json:"shape"`    // tree.shape of the source before it was last built
 }
 
 // cleanDue reports whether the derived data must be emptied before the next build, whatever changed.
@@ -227,8 +228,8 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 			return Plan{}, err
 		}
 	}
-	if !p.Incremental || t.st.Temp == "" || !onlyCode(cur, prev, changed, time.Unix(stamp, 0)) {
-		t.st.Temp = newName()
+	if shape := cur.shape(); !p.Incremental || t.st.Temp == "" || shape != t.st.Shape || !onlyCode(cur, changed, time.Unix(stamp, 0)) {
+		t.st.Temp, t.st.Shape = newName(), shape
 		if err := t.save(); err != nil {
 			return Plan{}, err
 		}
@@ -248,7 +249,7 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 // made. It is empty for every job, but keeps its path while only code changes. The path matters:
 // Swift packages' manifests are evaluated again, and the build is planned again, whenever TMPDIR
 // differs. A manifest may look at other files, which nothing would notice, so whatever else in the
-// source changes (onlyCode), and any build that may not rely on earlier ones, gets a path not used before.
+// source changes (shape, onlyCode), and any build that may not rely on earlier ones, gets a path not used before.
 func (t *Tree) TempDir() string {
 	if t.st.Temp == "" {
 		return ""

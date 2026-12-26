@@ -747,6 +747,7 @@ func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
 		fakeXcode{derived}.build(t, tr.Src, -1)
 		// xcodebuild adds this to the project, which the next job generates without it.
 		mustWrite(t, filepath.Join(tr.Src, "A.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"), "{}")
+		mustWrite(t, filepath.Join(tr.Src, "Kit/.added/by/xcodebuild"), "x")
 		if built {
 			if err := tr.Built(true, nil, now); err != nil {
 				t.Fatal(err)
