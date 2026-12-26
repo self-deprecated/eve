@@ -4,9 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -190,5 +192,31 @@ func TestExtractNeedsEmptyDest(t *testing.T) {
 func TestExtractGarbage(t *testing.T) {
 	if err := Extract(bytes.NewReader([]byte("not zstd")), filepath.Join(t.TempDir(), "o"), Limits{}); err == nil {
 		t.Error("garbage accepted")
+	}
+}
+
+// One copy buffer serves the whole archive; one per file made 655 MB of garbage for 20,000 files.
+func TestExtractReusesItsCopyBuffer(t *testing.T) {
+	const n = 1000
+	perEntry := func(entryAt func(name string) entry) int64 {
+		entries := make([]entry, n)
+		for i := range entries {
+			entries[i] = entryAt(fmt.Sprintf("e%d", i))
+		}
+		data, dest := craft(t, entries...), filepath.Join(t.TempDir(), "out")
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := Extract(bytes.NewReader(data), dest, Limits{}); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		return int64(after.TotalAlloc-before.TotalAlloc) / n
+	}
+	// Directories cost the same checks but no copy. Under -race those checks allocate a lot, as
+	// sync.Pool then drops items at random, so only the difference says anything.
+	dirs := perEntry(dir)
+	files := perEntry(func(name string) entry { return reg(name, "x") })
+	if files-dirs > 16<<10 {
+		t.Errorf("a file allocates %d bytes, a directory %d", files, dirs)
 	}
 }
