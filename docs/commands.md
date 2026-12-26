@@ -31,7 +31,7 @@ For `eve wait`, `submit --wait` and `run`:
 | 1 | failed (`failure.class`, `summary`, `hint`, `excerpt`) |
 | 64 | usage, or a verb the server can't run for this app (refused before uploading) |
 | 65 | rejected by Apple |
-| 69 | unavailable: the server or Apple can't be reached, or the server is older than the client |
+| 69 | unavailable: the server or Apple can't be reached, or the server is older than the client. From `eve logs`: also when the log was cut short, after printing the part that came |
 | 75 | still running when `--timeout` elapsed |
 | 76 | confirmation required (size guard) |
 | 78 | needs a human (`human.action`: unlock the phone, sign in to Xcode, accept an agreement, …) |
