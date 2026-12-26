@@ -230,6 +230,92 @@ func TestWriterLongLine(t *testing.T) {
 	}
 }
 
+// refWrite is Write with the newline search over the whole pending buffer, the simple form that
+// Write must match.
+func refWrite(w *writer, p []byte) {
+	w.buf = append(w.buf, p...)
+	if i := bytes.LastIndexByte(w.buf, '\n'); i >= 0 {
+		w.emit(w.buf[:i+1])
+		w.buf = append(w.buf[:0], w.buf[i+1:]...)
+	} else if len(w.buf) > maxLine {
+		cut := w.r.safeCut(w.buf, len(w.buf)-w.r.overlap())
+		w.emit(w.buf[:cut])
+		w.buf = append(w.buf[:0], w.buf[cut:]...)
+	}
+}
+
+// TestWriterMatchesFullSearch feeds random content full of secrets, at random split points, to
+// Write and to refWrite. After every write both must have passed on the same bytes and hold the
+// same pending line, without a newline in it.
+func TestWriterMatchesFullSearch(t *testing.T) {
+	r := newTest()
+	rng := rand.New(rand.NewPCG(3, 4))
+	pieces := []string{
+		apiKey, url.QueryEscape(apiKey), base64.StdEncoding.EncodeToString([]byte(apiKey)), "hunter2pass",
+		home + "/x", "jordan@example.com", "id:00008150-0011AABB22CC33DD", "Bearer abcdefghijklmnop0123456789",
+		"eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJ4In0.c2lnbmF0dXJl", "word", "\r", "é",
+		"-----BEGIN PRIVATE KEY-----", "MIGTAgEA", "-----END PRIVATE KEY-----",
+	}
+	// content appends at least n random bytes to b; newline and space are chances in 100.
+	content := func(b []byte, n, newline, space int) []byte {
+		for end := len(b) + n; len(b) < end; {
+			b = append(b, pieces[rng.IntN(len(pieces))]...)
+			if rng.IntN(100) < newline {
+				b = append(b, '\n')
+			}
+			if rng.IntN(100) < space {
+				b = append(b, ' ')
+			}
+		}
+		return b
+	}
+	run := func(in []byte, first, maxWrite int) {
+		t.Helper()
+		var gotOut, wantOut bytes.Buffer
+		got, want := &writer{r: r, w: &gotOut}, &writer{r: r, w: &wantOut}
+		same := func() {
+			t.Helper()
+			if !bytes.Equal(gotOut.Bytes(), wantOut.Bytes()) || !bytes.Equal(got.buf, want.buf) {
+				t.Fatal("Write differs from a search of the whole pending line")
+			}
+			if bytes.IndexByte(got.buf, '\n') >= 0 {
+				t.Fatal("newline left in the pending line")
+			}
+		}
+		n := first
+		for p := in; len(p) > 0; n = min(len(p), 1+rng.IntN(maxWrite)) {
+			if _, err := got.Write(p[:n]); err != nil {
+				t.Fatal(err)
+			}
+			refWrite(want, p[:n])
+			p = p[n:]
+			same()
+		}
+		_, _ = got.Close(), want.Close()
+		same()
+		if bytes.Contains(gotOut.Bytes(), []byte(apiKey)) {
+			t.Fatal("secret leaked")
+		}
+	}
+	for range 100 {
+		run(content(nil, 2000, 20, 50), 1, 60)
+	}
+	// Secrets lie across the 1 MiB cap and across the place the flush cuts, with and without
+	// whitespace to cut at; then the line ends and ordinary ones follow.
+	const dense = 8 << 10
+	for i := range 2 {
+		in := bytes.Repeat([]byte("/"), maxLine-dense)
+		in = content(in, 2*dense, 0, 50*(i%2))
+		in = content(in, dense, 20, 50)
+		run(in, maxLine-dense, 200)
+	}
+	// One secret at several offsets across the cap, the write that passes the cap ending inside it.
+	for k := 1; k < len(apiKey); k += 8 {
+		in := append(bytes.Repeat([]byte("/"), maxLine-k), apiKey+" end\nnext\n"...)
+		run(in, maxLine-k, len(apiKey))
+	}
+}
+
 func sampleLog(n int) string {
 	var b strings.Builder
 	for i := range n {
