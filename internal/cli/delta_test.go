@@ -249,11 +249,23 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 		"the server is too busy": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
 				if isDelta(req) {
-					http.Error(w, "busy", http.StatusServiceUnavailable)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: "not now", Code: "busy"})
 				}
 				return isDelta(req)
 			}
 		}, "PUT", "delta"},
+		"a proxy loses the server for a moment": {func(t *testing.T, r *deltaRig) {
+			lost := false
+			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
+				if !isDelta(req) || lost {
+					return false
+				}
+				lost = true
+				w.WriteHeader(http.StatusBadGateway)
+				return true
+			}
+		}, "delta", "delta"},
 		"the stored base is damaged": {func(t *testing.T, r *deltaRig) {
 			m, err := source.LoadManifest(r.manifest())
 			if err != nil {
@@ -582,4 +594,21 @@ func TestSubmitRetriesADroppedDelta(t *testing.T) {
 	}
 	r.write("Sources/App.swift", "import SwiftUI // edited twice\n")
 	r.want(r.submit(), "")
+}
+
+func TestSubmitRetriesADroppedUpload(t *testing.T) {
+	r := newDeltaRig(t)
+	drops := 0
+	r.intercept = func(_ http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodPut && drops == 0 {
+			drops++
+			_, _ = io.CopyN(io.Discard, req.Body, 90_000)
+			panic(http.ErrAbortHandler)
+		}
+		return false
+	}
+	r.want(r.submit(), "PUT")
+	if drops != 1 {
+		t.Errorf("%d uploads were dropped, want 1", drops)
+	}
 }
