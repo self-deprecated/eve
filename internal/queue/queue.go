@@ -51,7 +51,7 @@ type Queue struct {
 	Maintain func(context.Context)
 	// Slots is how many jobs run at once (at least one).
 	Slots int
-	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
+	// PhoneHold keeps the phone for the checkout whose exec on it just ended, so its next phone job
 	// goes before other checkouts' (docs/design.md §5.6).
 	PhoneHold time.Duration
 
@@ -250,9 +250,10 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	go func() {
 		defer q.jobs.Done()
 		q.exec(ctx, j, slot)
+		execNext := q.execNext(j)
 		q.mu.Lock()
 		q.slots[slot] = ""
-		q.endPhoneLocked(j)
+		q.endPhoneLocked(j, execNext)
 		q.mu.Unlock()
 		q.Kick() // fill the slot straight away
 	}()

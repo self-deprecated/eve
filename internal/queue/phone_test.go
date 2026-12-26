@@ -39,6 +39,7 @@ type phoneWorld struct {
 	last    string   // the checkout the phone is kept for
 	until   time.Time
 	next    string // a job of that checkout that began building during the hold
+	session bool   // an exec used the phone, or a job did during the hold after one
 	newest  map[string]time.Time
 	started time.Time
 }
@@ -146,6 +147,8 @@ func (w *phoneWorld) take(j store.Job, p phonePlan) {
 		w.t.Errorf("%s used the phone after a newer job of its checkout", p.name)
 	}
 	w.newest[j.Workspace] = j.CreatedAt
+	kept := w.last == j.Workspace && (w.next != "" || time.Now().Before(w.until))
+	w.session = j.Request.Options.Phone || kept && w.session
 	w.user, w.last, w.next = j.ID, "", ""
 }
 
@@ -156,7 +159,10 @@ func (w *phoneWorld) ended(j store.Job) {
 		w.next = ""
 	}
 	if w.user == j.ID {
-		w.user, w.last, w.until = "", j.Workspace, time.Now().Add(w.hold)
+		w.user = ""
+		if w.session {
+			w.last, w.until = j.Workspace, time.Now().Add(w.hold)
+		}
 	}
 }
 
@@ -228,6 +234,41 @@ func TestSessionKeepsThePhoneThroughItsOwnBuild(t *testing.T) {
 		w.at(30 * sec)
 		w.submit(api.VerbDevice, "a2", 180*sec, 5*sec) // outlasts the hold
 		w.submit(api.VerbExec, "a3", 0, 10*sec)
+		w.at(600 * sec)
+		w.wantLog("phone a1", "build b1", "build a2", "phone a2", "phone a3", "phone b1")
+	})
+}
+
+func TestPlainInstallDoesNotKeepThePhone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newPhoneWorld(t, 2, 300*sec)
+		w.submit(api.VerbDevice, "a1", 10*sec, 5*sec)
+		b := w.submit(api.VerbDevice, "b1", 12*sec, 5*sec)
+		w.at(600 * sec)
+		w.wantLog("build a1", "build b1", "phone a1", "phone b1")
+		w.wantEnd(b, api.StateSucceeded, 20*sec)
+	})
+}
+
+func TestInstallKeepsThePhoneForTheExecQueuedAfterIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newPhoneWorld(t, 2, 300*sec)
+		w.submit(api.VerbDevice, "a1", 10*sec, 5*sec)
+		w.submit(api.VerbDevice, "b1", 12*sec, 5*sec)
+		w.submit(api.VerbExec, "a2", 0, 5*sec)
+		w.at(600 * sec)
+		w.wantLog("build a1", "build b1", "phone a1", "phone a2", "phone b1")
+	})
+}
+
+func TestInstallDuringASessionKeepsThePhone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newPhoneWorld(t, 2, 60*sec)
+		w.submit(api.VerbExec, "a1", 0, 10*sec)
+		w.submit(api.VerbDevice, "a2", 10*sec, 5*sec)
+		w.submit(api.VerbDevice, "b1", 10*sec, 5*sec)
+		w.at(50 * sec) // a2 has installed; the agent looks at it, then clicks
+		w.submit(api.VerbExec, "a3", 0, 5*sec)
 		w.at(600 * sec)
 		w.wantLog("phone a1", "build b1", "build a2", "phone a2", "phone a3", "phone b1")
 	})

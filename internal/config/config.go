@@ -147,12 +147,12 @@ type TestflightConfig struct {
 type DeviceDefaults struct {
 	Default string         `yaml:"default"`
 	Bridge  BridgeSettings `yaml:"bridge"`
-	// Hold keeps the phone for the checkout whose phone job just ended, so its next one (a CarPlay
+	// Hold keeps the phone for the checkout whose exec on it just ended, so its next one (a CarPlay
 	// check, then a few clicks) goes before other checkouts'. nil: 5m; zero: no hold.
 	Hold *Duration `yaml:"hold"`
 }
 
-// PhoneHold is how long the phone stays with the checkout whose phone job just ended.
+// PhoneHold is how long the phone stays with the checkout whose exec on it just ended.
 func (d DeviceDefaults) PhoneHold() time.Duration {
 	if d.Hold == nil {
 		return 5 * time.Minute

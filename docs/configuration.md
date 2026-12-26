@@ -54,7 +54,7 @@ apps:
 # slots: 2                         # jobs that run at once; each has its own derived data and Simulator
 # device:
 #   default: "Sam’s iPhone"        # default phone for every app
-#   hold: 5m                       # the phone stays with the checkout whose phone job just ended; 0s: no hold
+#   hold: 5m                       # the phone stays with the checkout whose exec on it just ended; 0s: no hold
 #   bridge:                        # `eve bridge`: reach the phone over Tailscale away from home
 #     phone: iphone183             # its tailnet name or address (default: the only iPhone online)
 #     interface: en0               # the build Mac's LAN interface
@@ -172,7 +172,7 @@ group, so the check an agent runs on every change stays short.
 **Slots and the phone.** The server runs `slots` jobs at once. Jobs that use the paired iPhone
 (`device`, and `exec` with `--phone` or a command naming a script in `exec.phone`) use it one at
 a time; a phone job waits for it while other jobs pass. A `device` job builds first and needs the
-phone only to install; while it waits for the phone it is `queued` and takes no slot. When one ends, the phone
+phone only to install; while it waits for the phone it is `queued` and takes no slot. After an `exec`, the phone
 stays with that checkout for `device.hold`, so a CarPlay run followed by a few clicks isn't
 interleaved with another checkout's. Exec scripts that drive a Simulator must create their own
 device (by UDID) and use their own ports and derived data, since another job's script may run

@@ -18,6 +18,8 @@ type phoneUse struct {
 	// next is a job of that checkout which began building during the hold. The phone is kept until
 	// it installs, however long the build, or another checkout's job would break the session.
 	next string
+	// session is whether an exec used the phone, or a job did while it was kept after one.
+	session bool
 }
 
 // kept reports whether the phone is kept for a checkout.
@@ -83,7 +85,7 @@ func (q *Queue) startPhoneLocked(j store.Job) {
 	q.phoneJobs[j.ID] = j.Workspace
 	switch {
 	case phoneNow(j):
-		q.phone = phoneUse{job: j.ID}
+		q.usePhoneLocked(j)
 	case q.phone.kept() && q.phone.workspace == j.Workspace:
 		q.phone.next = j.ID
 	}
@@ -109,20 +111,47 @@ func (q *Queue) takePhone(j store.Job) bool {
 			return false
 		}
 	}
-	q.phone = phoneUse{job: j.ID}
+	q.usePhoneLocked(j)
 	return true
 }
 
+func (q *Queue) usePhoneLocked(j store.Job) {
+	q.phone = phoneUse{job: j.ID, session: j.Request.Options.Phone || q.phone.session && q.phone.kept()}
+}
+
+// execNext reports whether the next phone job of j's checkout is an exec, which may be about the
+// app j installs.
+func (q *Queue) execNext(j store.Job) bool {
+	if !UsesPhone(j) {
+		return false
+	}
+	ctx, cancel := bg()
+	defer cancel()
+	queued, err := q.Store.Queued(ctx)
+	if err != nil {
+		return true // keeping the phone a while too long breaks nothing
+	}
+	var next store.Job
+	for _, o := range queued {
+		if UsesPhone(o) && o.Workspace == j.Workspace && (next.ID == "" || o.CreatedAt.Before(next.CreatedAt)) {
+			next = o
+		}
+	}
+	return next.Request.Options.Phone
+}
+
 // endPhoneLocked records that j's run ended. If it had the phone, or the phone was kept for it, the
-// phone stays with its checkout for PhoneHold. The caller holds q.mu.
-func (q *Queue) endPhoneLocked(j store.Job) {
+// phone stays with its checkout for PhoneHold, provided this is a session or an exec comes next: a
+// plain install starts nothing that another checkout's job could break. The caller holds q.mu.
+func (q *Queue) endPhoneLocked(j store.Job, execNext bool) {
 	delete(q.phoneJobs, j.ID)
 	if q.phone.job != j.ID && q.phone.next != j.ID {
 		return
 	}
+	session := q.phone.session
 	q.phone = phoneUse{}
-	if j.Workspace != "" && q.PhoneHold > 0 {
-		q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
+	if j.Workspace != "" && q.PhoneHold > 0 && (session || execNext) {
+		q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold), session: session}
 		time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
 	}
 }

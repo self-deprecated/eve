@@ -8,6 +8,8 @@
   back to `queued`, saying it waits for the phone, gives its slot to other jobs, and later
   installs the build it made. `--events` prints a line for that.
 - A checkout's own phone jobs still run one at a time, in the order submitted.
+- `device.hold` applies after an `exec` on the phone, and to installs during it, not after a plain
+  `device` job, unless the same checkout's exec is queued right behind it.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

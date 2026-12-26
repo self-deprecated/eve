@@ -327,11 +327,14 @@ What jobs running at once must not share:
   up its slot: jobs waiting for a held phone never fill the slots. It keeps its age, so it is ahead
   of newer jobs for the next slot, and installs the build it kept. A checkout's phone jobs run one
   at a time, oldest first, even while they build: an older build never replaces a newer one on
-  the phone, and clicks submitted after a device job wait for its install. When a
-  phone job ends, the phone stays with its checkout for `device.hold` (default 5 minutes): a
+  the phone, and clicks submitted after a device job wait for its install. When an
+  exec on the phone ends, the phone stays with its checkout for `device.hold` (default 5 minutes): a
   CarPlay session is several jobs (a check run, then clicks and screenshots), and another
   checkout's job in between would break it. If the checkout's next phone job is a device job, the
-  phone also stays with it while that builds, however long. The hold lives in memory; a restart
+  phone also stays with it while that builds, however long, and for the hold after its install. A
+  plain install starts no session, so nothing is held after it, unless the checkout's next phone
+  job is already queued and is an exec. Clicks submitted only once the install has ended may find
+  that another checkout's job went first: submit them with it. The hold lives in memory; a restart
   drops it.
 
 There is no lock to take or release: a job says what it needs, and the queue is the wait. An
