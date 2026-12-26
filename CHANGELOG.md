@@ -14,6 +14,9 @@
 - `incremental: false` in server.yml, for all apps or for one, turns it off.
 - A job no longer builds in its slot's derived data, but in whichever of the app's free ones was last
   built from the same checkout, or else last built. No job waits for it.
+- Checkouts of one app that take turns each keep their derived data: up to `derivedDirs` (server.yml,
+  default 4) directories per app and verb. None is added with less than 40 GB free, and the extra ones
+  go after a week unused, or with less than 20 GB free.
 - Script phases see `EVE_JOB`, the job's id.
 - `jobs/<id>/src` no longer exists for `check` and `device`.
 

@@ -52,6 +52,7 @@ apps:
 #   testflight: {group: Internal}  # any key an apps: entry takes, shared by every other app
 
 # slots: 2                         # jobs that run at once, never sharing derived data or a Simulator
+# derivedDirs: 4                   # most build caches an app's checks may have, for checkouts that take turns; at least slots
 # device:
 #   default: "Sam’s iPhone"        # default phone for every app
 #   hold: 5m                       # the phone stays with the checkout whose phone job just ended; 0s: no hold

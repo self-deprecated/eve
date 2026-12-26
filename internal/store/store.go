@@ -339,6 +339,15 @@ func (s *Store) FinishedBefore(ctx context.Context, t time.Time) ([]Job, error) 
 	return listJobs(ctx, s.db, `state IN (`+terminalList+`) AND finished_at > 0 AND finished_at < ? ORDER BY finished_at ASC`, ms(t))
 }
 
+// FinishedSince reports whether a job of app and verb from workspace, created after t, ran to a
+// result.
+func (s *Store) FinishedSince(ctx context.Context, app string, verb api.Verb, workspace string, t time.Time) (bool, error) {
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE app = ? AND created_at > ? AND verb = ? AND workspace = ?
+		AND state IN (?, ?))`, app, ms(t), string(verb), workspace, string(api.StateSucceeded), string(api.StateFailed)).Scan(&ok)
+	return ok, err
+}
+
 // BaselineJobs returns the ids of the jobs whose bundle manifests are an app's size baseline.
 func (s *Store) BaselineJobs(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT job_id FROM baselines`)

@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -167,8 +169,15 @@ func TestDerivedDataNeverDelaysAJob(t *testing.T) {
 		t.Run(fmt.Sprint(slots, " slots"), func(t *testing.T) {
 			inBubble(t, func(t *testing.T, st *store.Store, dataDir string) {
 				r := rand.New(rand.NewSource(int64(slots)))
+				disk := rand.New(rand.NewSource(1)) // its own: used beside the jobs, under a lock
+				var mu sync.Mutex
 				b := newBuilder(t)
 				q := b.queue(st, dataDir, slots)
+				q.DerivedDirs, q.FreeDisk = 3, func(string) (uint64, bool) {
+					mu.Lock()
+					defer mu.Unlock()
+					return uint64(disk.Int63n(60e9)), true
+				}
 				stop := serve(q)
 				free := make([]time.Time, slots) // when each slot of an ideal queue is free
 				want := map[string]time.Time{}
@@ -202,4 +211,93 @@ func TestDerivedDataNeverDelaysAJob(t *testing.T) {
 			})
 		})
 	}
+}
+
+// run submits a check, waits for it to end and returns the name of the derived data it built in.
+func (b *builder) run(t *testing.T, q *Queue, workspace string) string {
+	t.Helper()
+	j := submitCheck(t, q.Store, "driver", workspace, 10*time.Second)
+	q.Kick()
+	time.Sleep(time.Minute)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dirs[j.ID]
+}
+
+func derivedDirs(q *Queue) []string {
+	works, _ := filepath.Glob(filepath.Join(q.DataDir, "derived", "driver", "*"+incremental.WorkExt, "state.json"))
+	for i, w := range works {
+		works[i] = strings.TrimSuffix(filepath.Base(filepath.Dir(w)), incremental.WorkExt)
+	}
+	slices.Sort(works)
+	return works
+}
+
+func TestCheckoutsTakingTurnsGetTheirOwnDerivedData(t *testing.T) {
+	inBubble(t, func(t *testing.T, st *store.Store, dataDir string) {
+		b := newBuilder(t)
+		q := b.queue(st, dataDir, 1)
+		var free atomic.Uint64
+		free.Store(100e9)
+		q.DerivedDirs, q.FreeDisk = 3, func(string) (uint64, bool) { return free.Load(), true }
+		stop := serve(q)
+		defer func() { stop() }()
+		expect := func(what, workspace, want string) {
+			t.Helper()
+			if got := b.run(t, q, workspace); got != want {
+				t.Errorf("%s: built in %q, want %q", what, got, want)
+			}
+		}
+		// One checkout after another, as worktrees come and go, needs no more than it did.
+		for i := range 4 {
+			expect("a checkout that follows another", fmt.Sprint("ws/", i), "check")
+			expect("its next build", fmt.Sprint("ws/", i), "check")
+		}
+		expect("one that comes back", "ws/2", "check-2")
+		expect("the one that was there", "ws/3", "check")
+		expect("its own again", "ws/2", "check-2")
+		free.Store(30e9)
+		expect("a third, without room for more", "ws/1", "check")
+		free.Store(100e9)
+		expect("the third, with room", "ws/3", "check-3")
+		expect("a fourth, at the limit: the least recently used", "ws/0", "check-2")
+
+		free.Store(10e9) // nearly full: the extra ones go, one per slot stays
+		expect("the first of them", "ws/1", "check")
+		if got := derivedDirs(q); !slices.Equal(got, []string{"check"}) {
+			t.Errorf("with the disk nearly full: %q", got)
+		}
+	})
+}
+
+func TestExtraDerivedDataGoes(t *testing.T) {
+	inBubble(t, func(t *testing.T, st *store.Store, dataDir string) {
+		b := newBuilder(t)
+		serveWith := func(limit int) (q *Queue, stop func()) {
+			q = b.queue(st, dataDir, 1)
+			q.DerivedDirs, q.FreeDisk = limit, func(string) (uint64, bool) { return 100e9, true }
+			return q, serve(q)
+		}
+		expect := func(what string, want ...string) {
+			t.Helper()
+			if got := derivedDirs(b.queue(st, dataDir, 1)); !slices.Equal(got, want) {
+				t.Errorf("%s: %q, want %q", what, got, want)
+			}
+		}
+		q, stop := serveWith(4)
+		for _, ws := range []string{"ws/a", "ws/b", "ws/a", "ws/c", "ws/a"} {
+			b.run(t, q, ws)
+		}
+		expect("checkouts taking turns", "check", "check-2", "check-3")
+		stop()
+		time.Sleep(extraIdle)
+		q, stop = serveWith(4)
+		b.run(t, q, "ws/new")
+		expect("a week later, one of them in use again", "check", "check-3")
+		stop()
+		q, stop = serveWith(1)
+		b.run(t, q, "ws/new")
+		expect("with a lower limit", "check")
+		stop()
+	})
 }

@@ -116,6 +116,27 @@ func TestSupersedableIsQueuedUnsharedChecksOfTheWorkspace(t *testing.T) {
 	}
 }
 
+func TestFinishedSince(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	before := time.Now().Add(-time.Minute)
+	j, _, _ := s.CreateJob(ctx, checkJob("laptop/one", "fp1"))
+	gone, _, _ := s.CreateJob(ctx, checkJob("laptop/two", "fp2"))
+	_, _, _ = s.Transition(ctx, gone.ID, Transition{To: api.StateCancelled})
+	is := func(what string, want bool, app string, verb api.Verb, workspace string, since time.Time) {
+		t.Helper()
+		if got, err := s.FinishedSince(ctx, app, verb, workspace, since); got != want || err != nil {
+			t.Errorf("%s: %t, %v", what, got, err)
+		}
+	}
+	is("queued", false, j.App, j.Verb, "laptop/one", before)
+	_, _, _ = s.Transition(ctx, j.ID, Transition{To: api.StateFailed})
+	is("failed", true, j.App, j.Verb, "laptop/one", before)
+	is("cancelled", false, j.App, j.Verb, "laptop/two", before)
+	is("another verb", false, j.App, api.VerbDevice, "laptop/one", before)
+	is("another app", false, "other", j.Verb, "laptop/one", before)
+	is("too long ago", false, j.App, j.Verb, "laptop/one", time.Now().Add(time.Minute))
+}
+
 func TestTransitionFromGuard(t *testing.T) {
 	s, ctx := open(t), context.Background()
 	j, _, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
