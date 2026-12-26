@@ -1,0 +1,28 @@
+name: exp-export-errors
+on:
+  push:
+    branches: ["10wh-exp/export-errors"]
+permissions:
+  contents: read
+concurrency:
+  group: exp-export-errors
+  cancel-in-progress: true
+jobs:
+  capture:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-26, xcode-27]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          if [ -d /Applications/Xcode_27.app ]; then sudo xcode-select -s /Applications/Xcode_27.app; fi
+          D=$(xcode-select -p); bash exp/run2.sh "${D%/Contents/Developer}" x
