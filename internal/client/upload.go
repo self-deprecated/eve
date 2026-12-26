@@ -15,15 +15,18 @@ import (
 	"github.com/self-deprecated/eve/internal/source"
 )
 
-// sendStall is how long an upload may go without the other end acknowledging a byte. There is
-// no limit on the whole: a first upload on a slow link takes as long as it takes. A variable
-// for tests.
-var sendStall = 90 * time.Second
+var ( // variables so tests can lower them
+	// sendStall is how long an upload may go without the other end acknowledging a byte. There is no
+	// limit on the whole: a first upload on a slow link takes as long as it takes.
+	sendStall = 90 * time.Second
+	// blindStall replaces it where the kernel doesn't say what was acknowledged (Windows): how long
+	// it may go without taking a byte itself. A slow link needs minutes to drain a send buffer.
+	blindStall = answerStall
+)
 
 const (
 	// answerStall is how long the server may take to answer once it has everything: well over the
-	// longest it works on a delta. It also stands in for sendStall where the kernel doesn't say
-	// what was acknowledged, as a slow link may take a minute or two to drain a send buffer.
+	// longest it works on a delta.
 	answerStall = source.RebuildMaxTime + 90*time.Second
 	// checkTimeout is for asking whether the server has an archive.
 	checkTimeout = 30 * time.Second
@@ -120,9 +123,11 @@ func (u *Upload) send(ctx context.Context, method, path string, r io.ReaderAt, s
 		return u.err
 	}
 	sctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	p := &progress{r: io.NewSectionReader(r, 0, size), left: size, last: time.Now()}
-	go p.watch(sctx, cancel)
+	var watcher sync.WaitGroup
+	watcher.Go(func() { p.watch(sctx, cancel) })
+	defer watcher.Wait()
+	defer cancel(nil)
 
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(sctx, &httptrace.ClientTrace{
 		GotConn: func(i httptrace.GotConnInfo) { p.setConn(i.Conn) },
@@ -222,7 +227,7 @@ func (p *progress) stalled() error {
 	case p.left == 0 && queued <= 0:
 		limit, what = answerStall, "everything was sent, but no answer came"
 	case p.conn != nil && queued < 0:
-		limit = answerStall
+		limit = blindStall
 	}
 	if time.Since(p.last) < limit {
 		return nil

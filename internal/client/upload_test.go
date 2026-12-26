@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -467,9 +468,15 @@ func TestClientIsSafeBesideAnUpload(t *testing.T) {
 // An HTTP/2 connection blocked in a write can't even be told that the upload was cancelled, so
 // nothing may use it again.
 func TestUploadLeavesAStuckHTTP2Connection(t *testing.T) {
-	stall := sendStall
-	sendStall = 3 * time.Second
-	t.Cleanup(func() { sendStall = stall })
+	send, blind, real := sendStall, blindStall, unacked
+	sendStall, blindStall = 3*time.Second, 3*time.Second
+	t.Cleanup(func() { sendStall, blindStall, unacked = send, blind, real })
+	t.Run("as this system does it", testStuckHTTP2)
+	unacked = func(net.Conn) int { return -1 }
+	t.Run("without the kernel's numbers", testStuckHTTP2)
+}
+
+func testStuckHTTP2(t *testing.T) {
 	var stored atomic.Bool
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
@@ -503,8 +510,12 @@ func TestUploadLeavesAStuckHTTP2Connection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	c := &Client{BaseURL: srv.URL, HTTP: hc}
-	err := c.Upload("abc").Whole(ctx, bytes.NewReader(make([]byte, uploadSize)), uploadSize, func(error, time.Duration) {})
+	start := time.Now()
+	var history []string
+	err := c.Upload("abc").Whole(ctx, bytes.NewReader(make([]byte, uploadSize)), uploadSize, func(err error, _ time.Duration) {
+		history = append(history, fmt.Sprintf("%s: %v", time.Since(start), err))
+	})
 	if err != nil || !stored.Load() {
-		t.Fatalf("error %v, stored %v", err, stored.Load())
+		t.Fatalf("error %v after %s, stored %v, %d connections, retries %q", err, time.Since(start), stored.Load(), dials.Load(), history)
 	}
 }
