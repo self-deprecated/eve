@@ -89,6 +89,25 @@ func (m *fakeMac) handle(c run.Cmd) (string, int, error) {
 	return "", 0, nil
 }
 
+// gatedRunner is the fake Mac's runner; gate, if set, runs before each command and may take its time.
+type gatedRunner struct {
+	run.Fake
+	mu   sync.Mutex
+	gate func(context.Context, run.Cmd) error
+}
+
+func (g *gatedRunner) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
+	g.mu.Lock()
+	gate := g.gate
+	g.mu.Unlock()
+	if gate != nil {
+		if err := gate(ctx, c); err != nil {
+			return run.Result{ExitCode: -1}, err
+		}
+	}
+	return g.Fake.Run(ctx, c)
+}
+
 // testRuns is how many times xcodebuild test ran.
 func (m *fakeMac) testRuns() int {
 	m.mu.Lock()
@@ -100,6 +119,7 @@ func (m *fakeMac) testRuns() int {
 type buildMac struct {
 	*System
 	mac    *fakeMac
+	runner *gatedRunner
 	cfg    *config.Server
 	url    string
 	token  string
@@ -128,7 +148,8 @@ func newBuildMac(t *testing.T) *buildMac {
 
 func (b *buildMac) start(t *testing.T) {
 	t.Helper()
-	sys, err := assemble(b.cfg, "0.1.0+abc1234", slog.New(slog.NewTextHandler(io.Discard, nil)), &run.Fake{Handler: b.mac.handle})
+	b.runner = &gatedRunner{Fake: run.Fake{Handler: b.mac.handle}}
+	sys, err := assemble(b.cfg, "0.1.0+abc1234", slog.New(slog.NewTextHandler(io.Discard, nil)), b.runner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,8 +190,17 @@ func git(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// check submits dir with the real CLI, waits, and returns the exit code and result.
+// check submits dir, waits for the result and until the server is done with the job.
 func (b *buildMac) check(t *testing.T, dir string, args ...string) (int, api.Result) {
+	t.Helper()
+	code, r := b.submit(t, dir, args...)
+	b.idle(t)
+	b.Reuse.Wait()
+	return code, r
+}
+
+// submit submits dir with the real CLI, waits, and returns the exit code and result.
+func (b *buildMac) submit(t *testing.T, dir string, args ...string) (int, api.Result) {
 	t.Helper()
 	t.Chdir(dir)
 	root, env := Root("test")
@@ -190,7 +220,6 @@ func (b *buildMac) check(t *testing.T, dir string, args ...string) (int, api.Res
 	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
 		t.Fatalf("%v: %s %s", err, out.String(), errOut.String())
 	}
-	b.idle(t)
 	return code, r
 }
 
@@ -415,5 +444,126 @@ func TestTwoSubmitsAtOnce(t *testing.T) {
 	wg.Wait()
 	if reused["twice"] > 1 || reused["x"] != 1 || reused["y"] != 1 {
 		t.Fatalf("reused: %v", reused)
+	}
+}
+
+// holdSecondLook makes the first look at Xcode after a test run hang until release is called or
+// the look is cancelled, as a slow xcodebuild does; held is closed once it hangs, over once it ends.
+func (b *buildMac) holdSecondLook(t *testing.T) (held, over chan struct{}, release func()) {
+	t.Helper()
+	held, over = make(chan struct{}), make(chan struct{})
+	released := make(chan struct{})
+	var tested, hung bool
+	b.runner.mu.Lock()
+	defer b.runner.mu.Unlock()
+	b.runner.gate = func(ctx context.Context, c run.Cmd) error {
+		b.runner.mu.Lock()
+		if len(c.Args) > 0 && c.Args[0] == "test" {
+			tested = true
+		}
+		hang := tested && !hung && len(c.Args) > 0 && c.Args[0] == "-version"
+		hung = hung || hang
+		b.runner.mu.Unlock()
+		if !hang {
+			return nil
+		}
+		close(held)
+		defer close(over)
+		select {
+		case <-released:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	release = sync.OnceFunc(func() { close(released) })
+	t.Cleanup(release)
+	return held, over, release
+}
+
+func TestASlowSecondLookHoldsUpNothing(t *testing.T) {
+	b := newBuildMac(t) // one slot
+	held, over, release := b.holdSecondLook(t)
+	_, first := b.submit(t, checkout(t, testedYML))
+	<-held
+	b.idle(t)
+	select {
+	case <-over:
+		t.Fatal("the slot stayed busy until the look at the inputs gave up")
+	default:
+	}
+
+	// An identical check does not count on a pass that isn't confirmed, and an unrelated one runs.
+	_, second := b.submit(t, checkout(t, testedYML))
+	_, other := b.submit(t, checkout(t, testedYML+"# other\n"))
+	if first.Outcome != api.StateSucceeded || second.Tests == nil || second.Reused != "" || other.Tests == nil || b.mac.testRuns() != 3 {
+		t.Fatalf("%+v %+v %+v", first, second, other)
+	}
+	b.idle(t)
+	release()
+	b.Reuse.Wait()
+	if _, r := b.check(t, checkout(t, testedYML)); r.Reused != first.ID && r.Reused != second.ID {
+		t.Fatalf("once confirmed, a pass is reused: %+v", r)
+	}
+}
+
+func TestWhatHappensDuringTheSecondLookCounts(t *testing.T) {
+	for name, meanwhile := range map[string]func(*testing.T, *buildMac){
+		"an identical check fails": func(t *testing.T, b *buildMac) {
+			b.mac.mu.Lock()
+			b.mac.summary = `{"result":"Failed","totalTestCount":3,"passedTests":2,"failedTests":1}`
+			b.mac.mu.Unlock()
+			if code, r := b.submit(t, checkout(t, testedYML)); code != api.ExitFailed {
+				t.Fatalf("%d %+v", code, r)
+			}
+			b.idle(t)
+			b.mac.mu.Lock()
+			b.mac.summary = allPassed
+			b.mac.mu.Unlock()
+		},
+		"Xcode changes": func(_ *testing.T, b *buildMac) {
+			b.mac.mu.Lock()
+			b.mac.xcode = "Xcode 27.0\nBuild version 27A1"
+			b.mac.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBuildMac(t)
+			held, _, release := b.holdSecondLook(t)
+			b.submit(t, checkout(t, testedYML))
+			<-held
+			meanwhile(t, b)
+			release()
+			b.Reuse.Wait()
+			if _, r := b.check(t, checkout(t, testedYML)); r.Reused != "" || r.Tests == nil {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+}
+
+func TestShutdownCancelsTheSecondLook(t *testing.T) {
+	b := newBuildMac(t)
+	held, _, _ := b.holdSecondLook(t)
+
+	_, first := b.submit(t, checkout(t, testedYML))
+	<-held
+	b.stop() // returns although nobody releases the look
+	b.start(t)
+	if _, r := b.check(t, checkout(t, testedYML)); r.Reused != "" || first.Outcome != api.StateSucceeded {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestACheckReadsXcodeOnceBeforeAndOnceAfter(t *testing.T) {
+	b := newBuildMac(t)
+	pinned := testedYML + "xcode: \"27\"\n"
+	if _, r := b.check(t, checkout(t, pinned)); r.Outcome != api.StateSucceeded {
+		t.Fatalf("%+v", r)
+	}
+	b.mac.mu.Lock()
+	defer b.mac.mu.Unlock()
+	if v, s := b.mac.calls["xcodebuild -version"], b.mac.calls["xcode-select -p"]; v != 2 || s != 2 {
+		t.Fatalf("xcodebuild -version ran %d times, xcode-select %d", v, s)
 	}
 }

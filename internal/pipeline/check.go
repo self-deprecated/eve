@@ -34,7 +34,7 @@ const maxFailures = 5
 func (c *Check) Run(jc *queue.JobCtx) error {
 	r := c.Reuse.begin(jc.Ctx, jc.Job)
 	err := c.run(jc, r)
-	r.end(jc.Ctx, jc.Job)
+	r.end(jc.Job) // the job has its result but still holds its slot: nothing slow here
 	return err
 }
 
@@ -42,7 +42,7 @@ func (c *Check) run(jc *queue.JobCtx, r *checkRun) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
-	ws, err := c.prepare(jc)
+	ws, err := c.prepareWith(jc, r.xcode)
 	if err != nil {
 		return swallow(err)
 	}

@@ -146,8 +146,11 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 	return sys, nil
 }
 
-// Close releases the database.
-func (s *System) Close() { _ = s.Store.Close() }
+// Close stops what outlives the jobs and releases the database.
+func (s *System) Close() {
+	s.Reuse.Close()
+	_ = s.Store.Close()
+}
 
 // route decides who hears about a job entering a state (docs/design.md §8).
 func (s *System) route(j store.Job, st api.State) []store.NewDelivery {

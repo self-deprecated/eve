@@ -43,6 +43,10 @@ type Reuse struct {
 	key    [32]byte // of the digests; random per process
 	mu     sync.Mutex
 	checks map[string]*identical // by store.CheckFingerprint
+
+	// confirming tracks the second looks at passed checks' inputs, which outlive their jobs.
+	confirming sync.WaitGroup
+	closing    chan struct{} // closed, under mu, by Close
 }
 
 // identical is what is known about the checks of one app, tree and test selection.
@@ -69,9 +73,31 @@ type inputs struct {
 
 // NewReuse returns an empty memory of passed checks.
 func NewReuse(cfg *config.Server, st *store.Store, r run.Runner, version string) *Reuse {
-	u := &Reuse{Config: cfg, Store: st, Runner: r, Version: version, Now: time.Now, checks: map[string]*identical{}}
+	u := &Reuse{Config: cfg, Store: st, Runner: r, Version: version, Now: time.Now, checks: map[string]*identical{}, closing: make(chan struct{})}
 	_, _ = rand.Read(u.key[:])
 	return u
+}
+
+// Wait returns once every check that has ended is either remembered or not.
+func (u *Reuse) Wait() { u.confirming.Wait() }
+
+// Close cancels the looks still under way, whose passes are then not remembered, and waits for them.
+func (u *Reuse) Close() {
+	u.mu.Lock()
+	if !u.closed() {
+		close(u.closing)
+	}
+	u.mu.Unlock()
+	u.Wait()
+}
+
+func (u *Reuse) closed() bool {
+	select {
+	case <-u.closing:
+		return true
+	default:
+		return false
+	}
 }
 
 // Find returns the passed check that can stand in for req, just submitted from workspace. It
@@ -157,16 +183,16 @@ func within(t, now time.Time, d time.Duration) bool {
 type checkRun struct {
 	u         *Reuse
 	fp        string
-	job       store.Job
 	failures  int
-	in        inputs // "" for what could not be determined
+	xcode     xcode.Selected // as read before the run; empty if it could not be
+	in        inputs         // "" for what could not be determined
 	simulator string
 	whole     bool // every test group ran at least one test
 }
 
 // begin notes what j starts with. The caller runs the check, fills in sim and whole, and calls end.
 func (u *Reuse) begin(ctx context.Context, j store.Job) *checkRun {
-	r := &checkRun{job: j}
+	r := &checkRun{}
 	if u == nil {
 		return r
 	}
@@ -179,7 +205,7 @@ func (u *Reuse) begin(ctx context.Context, j store.Job) *checkRun {
 	u.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, reuseLookup)
 	defer cancel()
-	r.in.host, _ = u.host(ctx, j.App)
+	r.in.host, r.xcode, _ = u.host(ctx, j.App)
 	return r
 }
 
@@ -192,8 +218,10 @@ func (r *checkRun) onSimulator(runtimes []xcode.SimRuntime, want string) {
 }
 
 // end remembers the check if it passed whole on inputs that are still the same, so that none
-// changed under it. A check that did not pass forgets an earlier identical pass.
-func (r *checkRun) end(ctx context.Context, j store.Job) {
+// changed under it. A check that did not pass forgets an earlier identical pass at once. Looking
+// at the inputs again can take seconds, and the job still holds its slot though its result is
+// out, so that happens on a goroutine of its own; until it is done, identical checks simply run.
+func (r *checkRun) end(j store.Job) {
 	u := r.u
 	if u == nil {
 		return
@@ -210,8 +238,26 @@ func (r *checkRun) end(ctx context.Context, j store.Job) {
 	if !r.whole || !passedWhole(j) || r.in.host == "" || r.in.sim == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, reuseLookup)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.closed() {
+		u.confirming.Go(func() { r.confirm(j, at) })
+	}
+}
+
+// confirm looks at the inputs again and remembers j, which passed whole at the time given, if they
+// are what it started with.
+func (r *checkRun) confirm(j store.Job, at time.Time) {
+	u := r.u
+	ctx, cancel := context.WithTimeout(context.Background(), reuseLookup) // the job's own has ended
 	defer cancel()
+	go func() {
+		select {
+		case <-u.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	if now, err := u.inputs(ctx, j.App, r.simulator); err != nil || now != r.in {
 		return
 	}
@@ -224,7 +270,7 @@ func (r *checkRun) end(ctx context.Context, j store.Job) {
 
 // inputs determines what a check of app would run with now.
 func (u *Reuse) inputs(ctx context.Context, app, simulator string) (inputs, error) {
-	host, err := u.host(ctx, app)
+	host, _, err := u.host(ctx, app)
 	if err != nil {
 		return inputs{}, err
 	}
@@ -241,36 +287,34 @@ func (u *Reuse) tools() xcode.Tools {
 	return xcode.Tools{Runner: u.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
 }
 
-func (u *Reuse) host(ctx context.Context, app string) (string, error) {
+func (u *Reuse) host(ctx context.Context, app string) (string, xcode.Selected, error) {
+	var none xcode.Selected
 	// A build without a revision of its own can't be told from another one.
 	if v := u.Version; v == "" || v == "dev" || strings.Contains(v, "unknown") || strings.Contains(v, "dirty") {
-		return "", fmt.Errorf("eve version %q does not identify the build", v)
+		return "", none, fmt.Errorf("eve version %q does not identify the build", v)
 	}
 	a, ok := u.Config.AppFor(app)
 	if !ok {
-		return "", fmt.Errorf("app %s is not configured", app)
+		return "", none, fmt.Errorf("app %s is not configured", app)
 	}
 	secrets := map[string]string{}
 	for k, ref := range a.Secrets {
 		v, err := config.ResolveSecret(ref)
 		if err != nil {
-			return "", err
+			return "", none, err
 		}
 		secrets[k] = v
 	}
-	dev, err := xcode.DeveloperDir(ctx, u.Runner)
+	sel, err := u.tools().Selected(ctx)
 	if err != nil {
-		return "", err
+		return "", none, err
 	}
-	version, err := u.tools().Version(ctx)
-	if err != nil {
-		return "", err
-	}
-	if dev == "" || !strings.Contains(version, "Build version ") {
-		return "", errors.New("the selected Xcode does not say which build it is")
+	if sel.DeveloperDir == "" || !strings.Contains(sel.Version, "Build version ") {
+		return "", none, errors.New("the selected Xcode does not say which build it is")
 	}
 	// All of server.yml, not only what a check is known to read: it seldom changes.
-	return u.digest(u.Version, u.Config, app, secrets, dev, version)
+	d, err := u.digest(u.Version, u.Config, app, secrets, sel.DeveloperDir, sel.Version)
+	return d, sel, err
 }
 
 func (u *Reuse) sim(runtimes []xcode.SimRuntime, want string) (string, error) {

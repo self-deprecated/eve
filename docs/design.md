@@ -1381,7 +1381,9 @@ boot). Requirements if it goes ahead:
   tree and requested test groups, eve's version, all of server.yml, the app's secret values, the
   selected Xcode's path and build, and the Simulator runtime's build and device type. They are
   read before the run, again after it (a change meanwhile means the pass is not remembered), and
-  again at the submit. Anything unreadable, or an eve build without a revision, means no reuse.
+  again at the submit. The look after the run can take seconds, so it happens once the job has
+  given up its slot; until it is done the pass can't be reused, and an identical check runs.
+ Anything unreadable, or an eve build without a revision, means no reuse.
 - *Whole check* means that tests ran in every requested group and none failed. A build-only check
   is never reused. An identical check that does not pass, for any reason, drops the earlier pass.
 - *Same workspace* means any workspace that has already submitted this tree and selection, not
