@@ -451,28 +451,45 @@ func (c *Client) finalResult(ctx context.Context, id string) (api.Result, error)
 }
 
 const (
-	// silenceLimit is three missed heartbeats (the server sends one every 15 s). It also covers
-	// connecting and the response headers, which servers before the early flush sent only with
-	// the first event or heartbeat.
-	silenceLimit = 45 * time.Second
-	// healthyAfter is how long a stream must last for the next retry to be quick again, so a
+	// silenceLimit is three missed heartbeats (the server sends one every 15 s). It applies once
+	// a connection has delivered a heartbeat on time. Until then, and for good behind a proxy
+	// that buffers them, silence proves little and unprovenLimit applies; it also covers
+	// connecting and the response headers.
+	silenceLimit  = 45 * time.Second
+	unprovenLimit = 10 * time.Minute
+	// healthyAfter is how long a stream must last for the next retries to be quick again, so a
 	// server that accepts and drops every connection still sees the backoff grow.
-	healthyAfter = 5 * time.Second
-	firstRetry   = 50 * time.Millisecond
+	healthyAfter = 15 * time.Second
+	quickRetries = 3
+	quickRetry   = 50 * time.Millisecond
 	maxRetry     = 30 * time.Second
 )
 
-// errSilent ends a stream on which nothing, not even a heartbeat, arrived for silenceLimit.
-var errSilent = fmt.Errorf("nothing received for %s", silenceLimit)
+// errSilent ends a stream on which nothing, not even a heartbeat, arrived for too long.
+var errSilent = errors.New("the connection went silent")
 
-// backoff yields retry delays doubling from firstRetry to maxRetry, each shortened by up to half
-// at random so that clients dropped together do not return together. The zero value is ready.
-type backoff struct{ step time.Duration }
+// backoff yields retry delays: quickRetries short ones, then 1 s doubling to maxRetry. Up to a
+// quarter is added at random so that clients dropped together do not return together. The zero
+// value is ready.
+type backoff struct {
+	quick int
+	step  time.Duration
+}
 
 func (b *backoff) next() time.Duration {
-	b.step = min(max(b.step*2, firstRetry), maxRetry)
-	return (b.step/2 + rand.N(b.step/2)).Round(time.Millisecond)
+	d := quickRetry
+	if b.quick < quickRetries {
+		b.quick++
+	} else {
+		b.step = min(max(b.step*2, time.Second), maxRetry)
+		d = b.step
+	}
+	return (d + rand.N(d/4)).Round(time.Millisecond)
 }
+
+// onTime reports whether a heartbeat that came gap after the bytes before it was sent just then,
+// not held back and delivered in a batch.
+func onTime(gap time.Duration) bool { return gap >= 10*time.Second && gap <= 20*time.Second }
 
 // aliveReader calls alive whenever bytes arrive.
 type aliveReader struct {
@@ -506,7 +523,7 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 			err = &ErrUnreachable{errSilent}
 		}
 	}()
-	silence := time.AfterFunc(silenceLimit, func() { cancel(errSilent) })
+	silence := time.AfterFunc(unprovenLimit, func() { cancel(errSilent) })
 	defer silence.Stop()
 	r, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/v1/jobs/"+url.PathEscape(id)+"/events", nil)
 	if err != nil {
@@ -527,13 +544,20 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 	}
 	opened, first := time.Now(), *last
 	defer func() { healthy = *last > first || time.Since(opened) >= healthyAfter }()
-	silence.Reset(silenceLimit)
-	sc := bufio.NewScanner(aliveReader{resp.Body, func() { silence.Reset(silenceLimit) }})
+	limit, heard, gap := unprovenLimit, opened, time.Duration(0)
+	silence.Reset(limit)
+	sc := bufio.NewScanner(aliveReader{resp.Body, func() {
+		gap, heard = time.Since(heard), time.Now()
+		silence.Reset(limit)
+	}})
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var data strings.Builder
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
+		case strings.HasPrefix(line, ":") && onTime(gap):
+			limit = silenceLimit
+			silence.Reset(limit)
 		case strings.HasPrefix(line, "data: "):
 			data.WriteString(strings.TrimPrefix(line, "data: "))
 		case line == "" && data.Len() > 0:

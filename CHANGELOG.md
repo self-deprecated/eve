@@ -3,12 +3,13 @@
 ## Unreleased
 
 ### Faster, surer reconnects while waiting
-- `eve wait` and `eve submit --wait` treat 45 s without any bytes (three missed heartbeats) as a
-  dead connection and reconnect. A connection that died silently used to hang the wait.
-- The first retry comes after at most 50 ms (was 1 s), and delays, now jittered, start over after
-  any stream that lasted 5 s or brought an event. Drops during a quiet phase used to add up to a
-  30 s delay after the job had finished. A server that drops every connection is still retried
-  at most every 15–30 s.
+- `eve wait` and `eve submit --wait` reconnect when a connection that delivered heartbeats goes
+  45 s without any bytes (three missed heartbeats). A connection that died silently used to hang
+  the wait. One that has not yet delivered a heartbeat on time, as behind a proxy that buffers
+  them, gets 10 minutes.
+- The first three retries come within about 60 ms each; then delays grow from 1 s to 30 s as
+  before, now jittered. They start over after any stream that lasted 15 s or brought an event.
+  Drops during a quiet phase used to add up to a 30 s delay after the job had finished.
 - The server answers an event stream at once instead of with its first event or heartbeat, and
   ends event streams when it stops: a restart with someone waiting no longer takes 10 s, during
   which new submits were refused. Other requests still get those 10 s to finish.
