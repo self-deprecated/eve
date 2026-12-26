@@ -185,6 +185,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
   eve.db                          SQLite (WAL): jobs, events, outbox, build_numbers, tokens
   eve.lock                        flock shared by `serve` and `eve run` for the allocator and worker
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
+  latest-build-<ASC app id>.json  what the last complete build-number lookup covered (§6.3); safe to delete
   derived/<app>/<verb>/           persistent DerivedData per app and verb
   jobs/<id>/                      workspace (APFS clone), logs/, artifacts/, secrets.xcconfig (0600),
                                   bundle-manifest.json.zst (every file in the .app with its size);
@@ -372,6 +373,10 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    the ASC term is fetched at allocation and cached for 10 minutes, so uploads made outside Eve
    (old scripts, Xcode Organizer) cannot collide. `--build-number` is validated against the same
    floor and reserved. Passed as `CURRENT_PROJECT_VERSION`.
+   The first lookup reads every build of the app and leaves a mark in the data directory: the
+   highest number, and how many builds were uploaded before a date two days below the newest.
+   Later lookups read newest uploads first and stop past that date if Apple's total shows as
+   many builds below it as before; otherwise, or without a usable mark, they read every build.
 2. **Archive** (`generic/platform=iOS`, `-allowProvisioningUpdates` for xcode-account). Afterwards,
    read `CFBundleVersion` from the app and every embedded extension in the archive and fail with
    `build.number_mismatch` unless all equal the allocated number (extensions with hardcoded

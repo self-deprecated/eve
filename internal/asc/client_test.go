@@ -316,24 +316,28 @@ func TestContextCancelStopsRetries(t *testing.T) {
 	}
 }
 
-// getAll's contract, through FindUploads: LatestBuildNumber no longer follows next links.
 func TestPaginationFollowsNextAndStaysOnHost(t *testing.T) {
-	const path = "/v1/apps/app1/buildUploads"
 	var base string
 	f := newFake(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("cursor") == "" {
 			reply(w, 200, map[string]any{
-				"data":  []any{uploadJSON("FAILED")},
-				"links": map[string]string{"next": base + path + "?cursor=Ag&limit=1"},
+				"data":  []any{buildJSON("b1", "9", "VALID", ""), buildJSON("b2", "202610161458", "VALID", "")},
+				"links": map[string]string{"next": base + "/v1/builds?cursor=Ag&limit=2"},
 			})
 			return
 		}
-		reply(w, 200, list(uploadJSON("COMPLETE")))
+		reply(w, 200, list(buildJSON("b3", "10", "PROCESSING", ""), buildJSON("b4", "2", "FAILED", "")))
 	})
 	base = f.c.BaseURL
-	sum, err := f.c.FindUploads(context.Background(), "app1", "0.1.0", "42")
-	if err != nil || sum.State != UploadComplete || sum.Records != 2 {
-		t.Fatalf("uploads = %+v %v", sum, err)
+	num, ok, err := f.c.LatestBuildNumber(context.Background(), "app1", "0.1.0")
+	if err != nil || !ok || num != "202610161458" {
+		t.Fatalf("latest = %q %v %v", num, ok, err)
+	}
+	q := f.calls[0].Query
+	for _, want := range []string{"filter%5Bapp%5D=app1", "filter%5BpreReleaseVersion.version%5D=0.1.0", "filter%5BprocessingState%5D=PROCESSING%2CFAILED%2CINVALID%2CVALID"} {
+		if !strings.Contains(q, want) {
+			t.Errorf("query %s lacks %s", q, want)
+		}
 	}
 	if len(f.calls) != 2 {
 		t.Errorf("pages fetched: %d", len(f.calls))
@@ -342,7 +346,7 @@ func TestPaginationFollowsNextAndStaysOnHost(t *testing.T) {
 	evil := newFake(t, func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"data": []any{}, "links": map[string]string{"next": "https://evil.example/v1/builds?cursor=Ag"}})
 	})
-	if _, err := evil.c.FindUploads(context.Background(), "app1", "0.1.0", "42"); err == nil || !strings.Contains(err.Error(), "refusing next link") {
+	if _, _, err := evil.c.LatestBuildNumber(context.Background(), "app1", "0.1.0"); err == nil || !strings.Contains(err.Error(), "refusing next link") {
 		t.Errorf("foreign next link: %v", err)
 	}
 }
