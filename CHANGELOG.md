@@ -98,6 +98,11 @@
   then built. It is now made in `src.tmp` and renamed to `src` once whole. A job an older server
   left unfinished is resumed from its complete `unpacked` copy.
 - Unpacking reuses one copy buffer instead of allocating one per file.
+### Checks without tests build for one architecture
+- On an Apple silicon build Mac, a check without `check.test` builds for arm64 only. It used to
+  compile everything twice, the second time for Intel Simulators. An app with a target that
+  excludes arm64 is built for every architecture, as before; `check.allArchs: true` in eve.yml asks
+  for that directly (it needs a server that knows the key).
 
 ### Jobs side by side; the phone one at a time
 
