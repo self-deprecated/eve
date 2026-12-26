@@ -45,7 +45,7 @@ func TestEntriesAreScopedByServer(t *testing.T) {
 	if len(p) != 1 || p[0].Server != quartz {
 		t.Fatalf("collecting on one server touched another: %+v", p)
 	}
-	_ = l.Drop(quartz, "j1", "unknown to the server")
+	_ = l.CollectAll([]Seen{{Server: quartz, ID: "j1", Note: "unknown to the server"}})
 	if p, _ := l.Pending(); len(p) != 0 {
 		t.Fatalf("%+v", p)
 	}
