@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"os/exec"
@@ -549,5 +550,56 @@ func TestXcodeSignInBecomesNeedsHuman(t *testing.T) {
 	got := h.get(t, j.ID)
 	if got.State != api.StateNeedsHuman || got.Result.Human.Action != api.HumanXcodeSignIn || got.Result.Failure.Class != "xcode.account" {
 		t.Fatalf("%s %+v %+v", got.State, got.Result.Human, got.Result.Failure)
+	}
+}
+
+// The upload worked, but the disk is full when eve wants to record it: whatever comes next, the
+// build is followed, not uploaded again or reported as failed.
+func TestAnUploadTheDatabaseCannotRecordIsNotRepeated(t *testing.T) {
+	for _, next := range []string{"space again", "server restart"} {
+		t.Run(next, func(t *testing.T) {
+			h := newHarness(t, SizeVerdict{})
+			j := h.submit(t, api.JobOptions{})
+			db, err := sql.Open("sqlite", "file:"+filepath.Join(h.q.DataDir, "eve.db")+"?_pragma=busy_timeout(10000)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE TRIGGER full BEFORE UPDATE ON jobs WHEN NEW.state IN ('processing','failed')
+				BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`); err != nil {
+				t.Fatal(err)
+			}
+			server, stop := context.WithCancel(context.Background())
+			defer stop()
+			done := make(chan struct{})
+			go func() { h.q.Exec(server, j); close(done) }()
+			for uploaded := false; !uploaded; time.Sleep(5 * time.Millisecond) {
+				h.sim.mu.Lock()
+				uploaded = h.sim.exports > 0
+				h.sim.mu.Unlock()
+			}
+			time.Sleep(400 * time.Millisecond) // a try or two
+			if s := h.get(t, j.ID).State; s != api.StateDelivering {
+				t.Fatalf("state %s", s)
+			}
+			if next == "server restart" {
+				stop()
+				<-done
+			}
+			if _, err := db.Exec(`DROP TRIGGER full`); err != nil {
+				t.Fatal(err)
+			}
+			if next == "server restart" {
+				h.asc.recon = asc.Reconciliation{Status: asc.Found}
+				if err := h.q.Recover(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				h.q.Exec(context.Background(), h.get(t, j.ID))
+			}
+			<-done
+			if got := h.get(t, j.ID); got.State != api.StateProcessing || h.sim.exports != 1 {
+				t.Fatalf("%s after %d uploads", got.State, h.sim.exports)
+			}
+		})
 	}
 }

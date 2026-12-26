@@ -16,6 +16,7 @@ import (
 	"github.com/self-deprecated/eve/internal/run"
 	"github.com/self-deprecated/eve/internal/simulator"
 	"github.com/self-deprecated/eve/internal/store"
+	"github.com/self-deprecated/eve/internal/xcode"
 )
 
 const (
@@ -44,6 +45,9 @@ type simctlSim struct {
 	onBoot          func()
 	onCreate        func()
 	onTest          func()
+	runtimes        string // instead of runtimesJSON
+	updates         int    // dyld shared cache builds
+	updateFailure   bool
 }
 
 const runtimesJSON = `{"runtimes":[
@@ -82,10 +86,20 @@ func (s *simctlSim) handle(c run.Cmd) (string, int, error) {
 	switch {
 	case c.Name == "/usr/bin/xcode-select":
 		return "/Applications/Xcode.app/Contents/Developer\n", 0, nil
+	case c.Name == "/usr/bin/sw_vers":
+		return "25G342\n", 0, nil
 	case c.Name == "/usr/bin/xcrun" && a[0] == "simctl":
 		switch a[1] {
+		case "runtime":
+			s.updates++
+			if s.updateFailure {
+				return "cancelled", 1, nil
+			}
 		case "list":
 			if a[3] == "runtimes" {
+				if s.runtimes != "" {
+					return s.runtimes, 0, nil
+				}
 				return runtimesJSON, 0, nil
 			}
 			var ds []string
@@ -632,5 +646,43 @@ func TestCheckBuildsAnAppServerYMLDoesNotList(t *testing.T) {
 	q.Exec(context.Background(), j)
 	if got, _ := st.Get(context.Background(), j.ID); got.State != api.StateSucceeded {
 		t.Fatalf("%s %+v", got.State, got.Result.Failure)
+	}
+}
+
+// uncachedMac gives sim's newest runtime a root and no dyld shared cache, and records the events.
+func uncachedMac(t *testing.T, sim *simctlSim) {
+	t.Helper()
+	old := xcode.DyldCaches
+	xcode.DyldCaches = t.TempDir()
+	t.Cleanup(func() { xcode.DyldCaches = old })
+	sim.runtimes = strings.Replace(runtimesJSON, `"version":"26.5",`, `"version":"26.5","buildversion":"23F77","runtimeRoot":"`+filepath.ToSlash(t.TempDir())+`",`, 1)
+}
+
+func TestCheckBuildsAMissingDyldCacheBeforeItsSimulator(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":3,"passedTests":3}`, updateFailure: fails}
+		uncachedMac(t, sim)
+		sim.onCreate = func() {
+			if sim.updates != 1 {
+				t.Errorf("%d cache builds before the device was made, want 1", sim.updates)
+			}
+		}
+		q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+		q.Exec(context.Background(), j)
+		got, _ := st.Get(context.Background(), j.ID)
+		if got.State != api.StateSucceeded || sim.updates != 1 {
+			t.Fatalf("build fails=%v: %s %+v, %d builds", fails, got.State, got.Result, sim.updates)
+		}
+	}
+}
+
+func TestABootThatNeverEndsNamesTheMissingCache(t *testing.T) {
+	sim := &simctlSim{bootFailure: "bootstatus", updateFailure: true}
+	uncachedMac(t, sim)
+	q, st, _, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+	q.Exec(context.Background(), j)
+	got, _ := st.Get(context.Background(), j.ID)
+	if f := got.Result.Failure; f == nil || !strings.Contains(f.Hint, "dyld_shared_cache update com.apple.CoreSimulator.SimRuntime.iOS-26-5`") {
+		t.Fatalf("%+v", got.Result.Failure)
 	}
 }

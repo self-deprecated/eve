@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -51,6 +52,11 @@ type Queue struct {
 	// slot is free. It runs beside the worker, never beside itself; jobs may start and run
 	// meanwhile, so it must leave their Simulators alone, and return when ctx ends.
 	Maintain func(context.Context)
+	// Prepare readies what the next job will need while the server is idle: after a start, once the
+	// jobs that ran have ended, and hourly. It runs beside the worker without the host lock, so jobs and
+	// `eve run` start meanwhile, and it must stay out of their way itself. It reports whether it is
+	// done; if not, it is called again a minute later.
+	Prepare func(context.Context) bool
 	// Slots is how many jobs run at once (at least one).
 	Slots int
 	// DerivedDirs is how many derived data directories an app and verb may have; at least Slots.
@@ -70,8 +76,10 @@ type Queue struct {
 	derived  map[string]string // derived data directory a running job has → the job's checkout
 	phone    phoneUse
 	// sweeping is Maintain, pruning the retention rules (prune.go).
-	sweeping, pruning chore
-	maintainEvery     time.Duration
+	sweeping, pruning, preparing chore
+	maintainEvery                time.Duration
+	prepared                     bool        // Prepare ran, and no job has since; only Run's goroutine uses it
+	again                        atomic.Bool // Prepare was not done
 	// hostUnlock releases the host lock; only Run's goroutine touches it, and hostWaiting.
 	hostUnlock  func()
 	hostWaiting bool           // another process has the host lock, and that is logged
@@ -81,6 +89,8 @@ type Queue struct {
 const (
 	// hostRetryEvery is how soon the worker tries again for a host lock that queued jobs wait for.
 	hostRetryEvery = 200 * time.Millisecond
+	// prepareAgain is how soon an idle server looks again whether everything is still ready.
+	prepareAgain = time.Hour
 )
 
 // chore is housekeeping done off Run's goroutine, so that queued jobs start meanwhile.
@@ -90,12 +100,13 @@ type chore struct {
 }
 
 // background runs do on its own goroutine, unless c is still running or ended less than every
-// ago. Only Run's goroutine calls it; Run waits for do before it returns.
-func (q *Queue) background(c *chore, every time.Duration, do func()) {
+// ago, and reports whether it did. Only Run's goroutine calls it; Run waits for do before it
+// returns.
+func (q *Queue) background(c *chore, every time.Duration, do func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if c.running || time.Since(c.ended) < every {
-		return
+		return false
 	}
 	c.running = true
 	q.jobs.Go(func() {
@@ -104,6 +115,27 @@ func (q *Queue) background(c *chore, every time.Duration, do func()) {
 		c.running, c.ended = false, time.Now()
 		q.mu.Unlock()
 		q.Kick() // an idle worker gives up the host lock
+	})
+	return true
+}
+
+// prepare starts Prepare if the server is idle and something may have changed since it was done.
+func (q *Queue) prepare(ctx context.Context) {
+	if q.Prepare == nil || q.busy() > 0 || q.maintaining() {
+		return
+	}
+	if q.prepared {
+		q.mu.Lock()
+		due := !q.preparing.running && time.Since(q.preparing.ended) >= prepareAgain
+		q.mu.Unlock()
+		if !due {
+			return
+		}
+	}
+	q.prepared = q.background(&q.preparing, q.maintainEvery, func() {
+		if !q.Prepare(ctx) {
+			q.again.Store(true)
+		}
 	})
 }
 
@@ -126,7 +158,6 @@ func UsesPhone(j store.Job) bool {
 
 type running struct {
 	cancel context.CancelFunc
-	phase  func() api.State
 
 	// mu orders Cancel against the end of a run: once settled, Cancel no longer relies on the
 	// runner and records the cancellation itself.
@@ -242,6 +273,9 @@ func (q *Queue) fill(ctx context.Context) error {
 			q.hostWaiting = errors.Is(err, flock.ErrLocked)
 			return nil
 		}
+		if q.hostWaiting {
+			q.prepared = false // `eve run` ran a job
+		}
 		q.hostUnlock, q.hostWaiting = unlock, false
 	}
 	if q.Maintain != nil {
@@ -255,7 +289,15 @@ func (q *Queue) fill(ctx context.Context) error {
 		if q.free() == 0 {
 			break
 		}
-		q.start(ctx, j)
+		if q.start(ctx, j) {
+			q.prepared = false
+		}
+	}
+	if q.again.Swap(false) {
+		q.prepared = false
+	}
+	if len(queued) == 0 {
+		q.prepare(ctx)
 	}
 	return nil
 }
@@ -378,14 +420,15 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
-	jc.derived = derived
+	jc.stop, jc.derived = ctx, derived
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		cancel()
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		delete(q.derived, q.derivedData(j.App, j.Verb, derived))
 		q.mu.Unlock()
 	}()
@@ -394,7 +437,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 		return
 	}
 	err := p.Run(jc)
-	q.settle(jc, err)
+	q.settle(jc, r, err)
 }
 
 func (q *Queue) cancelledByUser(id string) bool {
@@ -409,6 +452,14 @@ func (q *Queue) cancelledByUser(id string) bool {
 	return r.byUser
 }
 
+// forgetLocked drops job id's runner r; q.mu is held. A parked job's watcher may have taken its
+// place while the worker was still finishing, and must stay for Cancel to find.
+func (q *Queue) forgetLocked(id string, r *running) {
+	if q.running[id] == r {
+		delete(q.running, id)
+	}
+}
+
 func (q *Queue) runner(id string) *running {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -416,17 +467,14 @@ func (q *Queue) runner(id string) *running {
 }
 
 // settle makes sure a job that returned from its pipeline is terminal or parked.
-func (q *Queue) settle(jc *JobCtx, err error) {
-	byUser := false
-	if r := q.runner(jc.Job.ID); r != nil {
-		byUser = r.settle()
-	}
-	cur, gerr := q.Store.Get(context.Background(), jc.Job.ID)
+func (q *Queue) settle(jc *JobCtx, r *running, err error) {
+	byUser := r.settle()
+	cur, gerr := jc.stored()
 	if gerr != nil {
 		q.Log.Error("settle", "job", jc.Job.ID, "err", gerr)
 		return
 	}
-	if cur.State.Terminal() || cur.State.Parked() || cur.State == api.StateWaitingForDevice {
+	if cur.State.Terminal() || cur.State.Parked() {
 		return
 	}
 	switch {
@@ -476,20 +524,22 @@ func (q *Queue) watch(ctx context.Context, j store.Job) {
 	jctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jc := q.newJobCtx(jctx, j)
+	jc.stop = ctx
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		q.mu.Unlock()
 	}()
 	if err := p.Watch(jc); err != nil {
 		q.Log.Warn("watcher", "job", j.ID, "err", err)
 	}
-	if r := q.runner(j.ID); r != nil && r.settle() {
-		if cur, err := q.Store.Get(context.Background(), j.ID); err == nil && !cur.State.Terminal() {
-			_, _ = q.finish(context.Background(), j.ID, api.StateCancelled, "cancelled", nil)
+	if r.settle() {
+		if cur, err := jc.stored(); err == nil && !cur.State.Terminal() {
+			_ = jc.finishDetached(api.StateCancelled, "cancelled", nil)
 		}
 	}
 }
@@ -503,6 +553,7 @@ func (q *Queue) expireConfirmations(ctx context.Context) {
 	for _, j := range jobs {
 		if !j.DeadlineAt.IsZero() && time.Now().After(j.DeadlineAt) {
 			jc := q.newJobCtx(ctx, j)
+			jc.stop = nil // the next tick tries again; the worker must not wait here
 			_ = jc.Fail("size.confirmation_timeout", "Nobody confirmed or rejected the size increase in time.",
 				"Resubmit, then `eve confirm` or fix the project.", func(j *store.Job) {
 					if j.Result.Size != nil {
@@ -561,13 +612,35 @@ func (q *Queue) Cancel(ctx context.Context, id string, force bool) (store.Job, e
 	if err != nil {
 		return store.Job{}, err
 	}
+	if j.State == api.StateWaitingForDevice {
+		// Nothing has to stop before the job can end, so record it now: a server that dies before
+		// its worker returns must not install the app after all.
+		done, err := q.transition(ctx, id, store.Transition{From: j.State, To: api.StateCancelled, Message: "cancelled"})
+		if err == nil {
+			if r := q.runner(id); r != nil {
+				r.mu.Lock()
+				r.byUser = true
+				r.mu.Unlock()
+				r.cancel()
+			}
+			return done, nil
+		}
+		if j, err = q.Store.Get(ctx, id); err != nil { // it has moved on
+			return store.Job{}, err
+		}
+	}
 	if j.State.Terminal() {
 		return j, nil
 	}
 	if r := q.runner(id); r != nil {
 		r.mu.Lock()
 		if !r.settled {
-			if r.phase() == api.StateDelivering && !force {
+			// It may have moved on since; jc.Job is its goroutine's own, so ask the store.
+			if j, err = q.Store.Get(ctx, id); err != nil {
+				r.mu.Unlock()
+				return j, err
+			}
+			if j.State == api.StateDelivering && !force {
 				r.mu.Unlock()
 				return j, ErrNotCancellable
 			}
@@ -630,12 +703,15 @@ func (q *Queue) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Side by side, as each may take all of its grace; nothing is resumed before all are gone.
+	var orphans sync.WaitGroup
 	for _, j := range jobs {
 		if j.Pgid > 1 && run.GroupAlive(j.Pgid) && run.OwnedByUs(j.Pgid) {
 			q.Log.Warn("killing orphaned process group", "job", j.ID, "pgid", j.Pgid)
-			run.KillGroup(j.Pgid, q.OrphanGrace)
+			orphans.Go(func() { run.KillGroup(j.Pgid, q.OrphanGrace) })
 		}
 	}
+	orphans.Wait()
 	for _, j := range jobs {
 		switch j.State {
 		case api.StateQueued, api.StateAwaitingConfirmation, api.StateProcessing, api.StateDistributing:
@@ -644,9 +720,11 @@ func (q *Queue) Recover(ctx context.Context) error {
 		}
 		resume := j.State
 		if j.ResumeFrom == resume && j.PhaseAttempts >= 1 {
-			_, _ = q.finish(ctx, j.ID, api.StateInterrupted, fmt.Sprintf("interrupted twice in %s", resume), func(j *store.Job) {
+			if _, err := q.finish(ctx, j.ID, api.StateInterrupted, fmt.Sprintf("interrupted twice in %s", resume), func(j *store.Job) {
 				j.Result.Failure = &api.Failure{Class: "eve.interrupted", Summary: fmt.Sprintf("The server stopped twice while this job was %s.", resume), By: "rules"}
-			})
+			}); err != nil {
+				return err
+			}
 			continue
 		}
 		if _, err := q.transition(ctx, j.ID, store.Transition{

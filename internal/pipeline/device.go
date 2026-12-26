@@ -215,6 +215,10 @@ func (p *Device) installAndLaunch(jc *queue.JobCtx, ws *workspace, dev xcode.Dev
 			if err := p.Sleep(jc.Ctx, p.DevicePoll); err != nil {
 				return err
 			}
+			// The server can cancel a job that `eve run` has in another process.
+			if cur, err := p.Store.Get(jc.Ctx, jc.Job.ID); err == nil && cur.State.Terminal() {
+				return errHandled
+			}
 		}
 	}
 	detail := dev.Name

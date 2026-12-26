@@ -2,6 +2,8 @@ package xcode
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -244,5 +246,30 @@ func TestParseUserAppsKeepsOnlyAppsIOSDidNotShip(t *testing.T) {
 	}
 	if _, err := parseUserApps([]byte("{ not json")); err == nil {
 		t.Fatal("unreadable output must fail the reset")
+	}
+}
+
+func TestTheBackgroundBandCoversAWholeSimulatorAndNothingElse(t *testing.T) {
+	const id, other = "0825B3D6-A17B-49A1-AC3C-0DADB895B9F8", "3A8D25F8-B2D2-4E62-9CCE-A0A0C764B856"
+	list, code := "    1     0 /sbin/launchd\n   10     1 launchd_sim /Users/me/Devices/"+id+"/data/var/run/launchd_bootstrap.plist\n   11    10 /iOS/SpringBoard\n"+
+		"   12    11 /iOS/a.appex\n   20     1 launchd_sim /Users/me/Devices/"+other+"/data/var/run/launchd_bootstrap.plist\n   21    20 /iOS/SpringBoard\n   30     1 xcodebuild "+id+"\n", 0
+	tools := Tools{Runner: &run.Fake{Handler: func(run.Cmd) (string, int, error) { return list, code, nil }}}
+	got := map[int]bool{}
+	var fail error
+	old := Background
+	defer func() { Background = old }()
+	Background = func(pid int, on bool) error { got[pid] = on; return fail }
+	if err := tools.SetSimulatorBackground(context.Background(), id, true); err != nil || !maps.Equal(got, map[int]bool{10: true, 11: true, 12: true}) {
+		t.Fatalf("%v %v", got, err)
+	}
+	if fail = errors.New("no"); tools.SetSimulatorBackground(context.Background(), id, false) == nil {
+		t.Fatal("hid a failure")
+	}
+	fail = nil
+	if tools.SetSimulatorBackground(context.Background(), "4A8D25F8-B2D2-4E62-9CCE-A0A0C764B856", true) == nil {
+		t.Fatal("found a device that is not running")
+	}
+	if code = 1; tools.SetSimulatorBackground(context.Background(), id, true) == nil {
+		t.Fatal("ps failed")
 	}
 }

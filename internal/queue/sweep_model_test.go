@@ -42,7 +42,14 @@ func (w *simWorld) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		_, _ = io.WriteString(c.Stdout, "{}")
 		return run.Result{}, nil
 	}
+	if filepath.Base(c.Name) == "sysctl" { // memory pressure, so that no device is kept
+		_, _ = io.WriteString(c.Stdout, "2\n")
+		return run.Result{}, nil
+	}
 	fail := run.Result{ExitCode: 1}
+	if filepath.Base(c.Name) == "ps" { // no harm to a device that was never in the background
+		return fail, nil
+	}
 	switch sub := c.Args[1]; sub {
 	case "list":
 		ds := []xcode.SimDevice{}

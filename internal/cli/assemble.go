@@ -43,6 +43,7 @@ type System struct {
 	Bridge    *bridge.Manager
 	Reuse     *pipeline.Reuse
 	Log       *slog.Logger
+	runner    run.Runner
 }
 
 // Assemble opens the database and wires every package together.
@@ -67,7 +68,7 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 	}
 	sys := &System{
 		Config: cfg, Store: st, Sources: source.Store{Dir: filepath.Join(cfg.DataDir, "sources"), Free: syscallStatfs{}.free}, ASC: ascClient,
-		Reuse: pipeline.NewReuse(cfg, st, runner, version), Log: log,
+		Reuse: pipeline.NewReuse(cfg, st, runner, version), Log: log, runner: runner,
 	}
 
 	home, _ := os.UserHomeDir()
@@ -104,6 +105,14 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 		if err := lifecycle.Sweep(sweep, tools); err != nil {
 			log.Warn("Simulator cleanup deferred", "err", err)
 		}
+	}
+
+	q.Prepare = func(ctx context.Context) bool {
+		done, err := sys.simulators().WhileIdle(ctx, sys.tools(), func(msg string) { log.Info(msg) })
+		if err != nil && ctx.Err() == nil {
+			log.Warn("no Simulator prepared for the next check", "err", err)
+		}
+		return done
 	}
 
 	bridgeTools := xcode.Tools{Runner: deps.Runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
@@ -219,6 +228,15 @@ func findTailscale(extra []string) (string, error) {
 func fileExecutable(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0
+}
+
+func (s *System) simulators() *simulator.Manager {
+	return &simulator.Manager{Store: s.Store, DataDir: s.Config.DataDir, Settings: s.Config.Simulators}
+}
+
+func (s *System) tools() xcode.Tools {
+	home, _ := os.UserHomeDir()
+	return xcode.Tools{Runner: s.runner, Env: xcode.ChildEnv(xcode.EnvSpec{Home: home, User: os.Getenv("USER")})}
 }
 
 // Housekeep prunes old uploads and job workspaces.
@@ -380,6 +398,7 @@ func (s *System) Doctor(ctx context.Context) any {
 	} else {
 		add("xcode", "fail", firstLine(outp))
 	}
+	add(s.simulatorCache(ctx))
 	if p, err := exec.LookPath("rsync"); err == nil && p != "/usr/bin/rsync" {
 		add("rsync", "warn", "server PATH resolves rsync to "+p+" (children always get /usr/bin first)")
 	} else {
@@ -434,6 +453,26 @@ func (s *System) Doctor(ctx context.Context) any {
 		add("disk", status, fmt.Sprintf("%.0f GB free in %s", float64(free)/1e9, s.Config.DataDir))
 	}
 	return out
+}
+
+// simulatorCache is the doctor line for the dyld shared cache of the newest iOS runtime.
+func (s *System) simulatorCache(ctx context.Context) (name, status, detail string) {
+	name = "simulator cache"
+	runtimes, err := s.tools().Runtimes(ctx)
+	id, missing := "", false
+	if err == nil {
+		id, _, err = xcode.PickSimulator(runtimes, "")
+	}
+	if err == nil {
+		missing, err = s.tools().DyldCacheMissing(ctx, runtimes, id)
+	}
+	switch {
+	case err != nil:
+		return name, "warn", "not known: " + err.Error()
+	case missing:
+		return name, "warn", "no dyld shared cache for " + id + ", as after a macOS update: Simulators boot very slowly, if at all. eve builds it when idle or before the next check; by hand: xcrun simctl runtime dyld_shared_cache update " + id
+	}
+	return name, "ok", id + " has its dyld shared cache"
 }
 
 func firstLine(s string) string {

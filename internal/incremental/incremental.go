@@ -79,6 +79,7 @@ type Tree struct {
 	begun, ready  bool  // Ready was called, and succeeded
 	incremental   bool
 	closed        bool
+	removed       chan struct{} // closed once the last tree is gone; nil before Ready removes it
 }
 
 // Plan says how a build will use its derived data.
@@ -234,7 +235,12 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 	}
 	p.Files, p.Changed = cur.files(), changed
 	t.ready, t.incremental = true, p.Incremental
-	_ = removeAll(t.prev())
+	// The build need not wait for this. If it is cut short, the next Open removes the rest.
+	t.removed = make(chan struct{})
+	go func() {
+		defer close(t.removed)
+		_ = removeAll(t.prev())
+	}()
 	return p, nil
 }
 
@@ -371,6 +377,9 @@ func (t *Tree) Close() {
 	t.closed = true
 	defer t.unlock()
 	_ = removeAll(t.temp())
+	if t.removed != nil {
+		<-t.removed // the next job moves its own last tree there
+	}
 	if t.begun || !t.opened.Built {
 		return
 	}

@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+### A Simulator ready before the check needs it
+- An idle server boots the Simulator the next check will want, or replaces one used for 50
+  checks, instead of leaving that to the check. It does so only if a check used one within
+  `simulators.prepareWithin` (default 6h; `0s` turns it off), one device at a time, never while a
+  job is queued or running, under memory pressure or on battery. A check that arrives meanwhile
+  takes the boot over.
+- It boots at background priority, so that other jobs go first. Nothing stays booted longer than
+  before, unless `prepareWithin` is set to more than 6h: then one device does.
+
+### Simulators after a macOS update
+- iOS runtimes before 27 need a dyld shared cache that macOS updates and new runtimes leave missing.
+  Without it a Simulator took minutes to boot, or failed the check at the 4-minute limit with a hint
+  about memory. A check now builds the missing cache first and says so; the server does it while
+  idle. If the build fails, the check goes on as before. `eve doctor --host` shows the state, and
+  the hint of a boot that never finished names a missing cache.
+
+### The right Simulator runtime when two have one version
+- Xcode 27 can list two runtimes of the same iOS version, one of them for a single special iPhone,
+  in either order. A check took the first, so it could fail with `simulator.unavailable` for the
+  device type eve.yml names, or test on the odd device. It now takes the runtime that offers the
+  wanted type, then the one with the most device types.
+
+### Cancelling a job that waits for the phone
+- `eve cancel` on a `device` job in `waiting_for_device` ends it. The job used to stay as it was:
+  `eve wait` hung until a second cancel, and the next server start installed the app after all.
+  Ctrl-C ends a waiting `eve run device` too.
+- Jobs cancelled that way before this update still count as waiting. Cancel them again before
+  updating, or the server's next start installs them.
+
+### Jobs end even if the disk was full
+- When the database can't record that a job ended (a full disk), the server tries again until it
+  can, at most 15 s after there is space. Such a job used to stay `building` forever, and
+  `eve wait` with it, until the server restarted. A TestFlight upload that worked is followed, not
+  reported as failed, and queued jobs stay queued.
+- Cancelling a TestFlight job just after its upload stops eve from following the build. Its watcher could
+  go on with the cancelled job.
+
+### Quicker recovery after a crash
+- A server that died with several jobs running stops their leftover processes side by side at the
+  next start. Jobs resume after at most 20 s, not 20 s per leftover that ignores the interrupt.
+
+### No 10 s wait after a script that leaves something running
+- When a `pre` or `exec` command exits but a process it started still holds its output (`metro &`,
+  `log stream &`), eve stops waiting once that output has been quiet for 2 s, or 0.5 s if the
+  process left the command's process group. It used to wait 10 s; that is still the limit for one
+  that keeps writing. **Such a process's output after a longer silence is no longer in the log.**
+  It is left running as before.
+- Everything the command itself wrote is kept however slowly the log is written. Up to 64 KB could
+  be lost when writing took longer than those 10 s.
+- Cancelling a job no longer waits up to 10 s for a background child that ignores SIGINT, as a
+  shell's `work &` does: it is killed once only such processes are left. One that handles SIGINT
+  keeps its time to clean up.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for
@@ -99,6 +152,9 @@
   failed incremental build is repeated without the last builds' output unless its errors are all in
   changed files. Events and an `incremental` note in the result say what happened.
 - `incremental: false` in server.yml, for all apps or for one, turns it off.
+- Before each build eve compares the new source with the last one, byte for byte. That is 2-3 times
+  faster for apps with tens of thousands of files (`node_modules`, `Pods`), and the last source is
+  removed while Xcode builds instead of before.
 - A job no longer builds in its slot's derived data, but in whichever of the app's free ones was last
   built from the same checkout, or else last built. No job waits for it.
 - Checkouts of one app that take turns each keep their derived data: up to `derivedDirs` (server.yml,

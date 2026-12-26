@@ -158,6 +158,14 @@ one until it expires, §20); isolating one app's builds from another's credentia
   the job. On start, `serve` kills any surviving group from a previous run (after checking the
   pgid still belongs to a Eve child) **before** recovering jobs, so a requeued job never races
   an orphaned xcodebuild for DerivedData or provisioning state.
+- **Output held by a survivor.** A command's child can outlive it with the output pipe open. eve reads
+  the pipe itself (on Unix): what the command wrote is in the pipe when it exits, and is always
+  read. After that it waits for more until the pipe has been empty for 2 s (0.5 s if nothing is
+  left in the process group), 10 s at most. The survivor is not killed, and until those 10 s are over
+  its pipe is still read, and discarded, so it gets no broken pipe sooner than it would have. 2 s
+  because `simctl io recordVideo` was seen to pause for 1.4 s. After a cancel there is no quiet
+  limit, so a child handling SIGINT keeps its time; once everything left in the group ignores
+  SIGINT the group is killed.
 
 ### 4.2 Network and auth
 
@@ -295,7 +303,7 @@ What to Test was set and whether the tester has accepted their invite. Hard cap 
 
 ### 5.5 Restart recovery
 
-On start, after killing orphaned process groups (§4.1), each non-terminal job resumes by phase:
+On start, after killing orphaned process groups (§4.1), all of them at once, each non-terminal job resumes by phase:
 
 | Phase at crash | Recovery |
 |---|---|
@@ -314,6 +322,14 @@ the job's first delivery, xcodebuild itself printed `EXPORT FAILED`, and the
 or signing with only certificate and profile errors. Neither place may show an upload or a network
 error, and the bundle must date from this export. The output is read before redaction, which
 rewrites paths. eve then asks Apple once; any trace of the build, or no answer, reconciles after all.
+
+A job's end, its parking (an upload that worked) and its leaving the queue are written until the
+database takes them, 250 ms to 15 s apart: on a full disk the job would otherwise look as if it ran
+forever. Before each try eve reads the stored state, so an end already stored, by whomever, stands and
+is announced once. The job keeps its slot meanwhile: other slots go on, and with none left, jobs stay
+queued. A cancel is recorded the same way, but one that comes after the work is done doesn't change
+the outcome still to be written. A server stop doesn't wait: the job is left for recovery as above, and an
+upload is reconciled.
 
 ### 5.6 Concurrency
 
@@ -366,8 +382,9 @@ source directory beside it, `<verb>.work/src`, a real one: a symlink to a direct
 not help. The rule that keeps this from ever building old code: *a path never has the same time
 with other contents.* Xcode would take such a file for unchanged and pass a check of the old code.
 
-1. Each job gets a new tree there; the last one is moved aside, only to compare with. Nothing is
-   synced in place, so a deleted file, or one no longer generated, cannot survive.
+1. Each job gets a new tree there; the last one is moved aside, only to compare with, and removed
+   while Xcode builds: until then both need room. Nothing is synced in place, so a deleted file,
+   or one no longer generated, cannot survive.
 2. After XcodeGen and `pre`, just before xcodebuild, a regular file gets the last tree's time if
    path, mode and every byte are the same. All others, and all directories, get a time newer than
    any the derived data has seen, also after the clock was set back. The client's times are never
@@ -548,7 +565,9 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    Either enters `waiting_for_device` once (which notifies the human webhook, if set) and retries
    that step every 5 s for up to 10 min from the first wait, then ends `needs_human` with that
    action. Each attempt is classified on its own output. Any other failure fails at once. Device
-   jobs wait on the worker, so another build waits at most those 10 minutes.
+   jobs wait on the worker, so another build waits at most those 10 minutes. `eve cancel` ends a
+   waiting job at once, before its worker returns, so not even a server that dies then installs the
+   app after a restart. Ctrl-C does the same to a waiting `eve run device`.
 5. Failure classes: `device.locked` (FBSOpenApplicationErrorDomain 7), `device.unavailable`,
    `device.untrusted_developer`, `device.attestation` ("Unable to Verify App": hint restart the
    phone).
@@ -616,12 +635,54 @@ erasing brings the first-boot setup back. A device that cannot be reused (not bo
 bootable, renamed, missing, failing its reset, borrowed, or after 50 checks) is retired and
 replaced. So is the device of a check that failed for a reason other than its code (anything but
 `build.*`, `tests.*` or `test.failed`), since the device may be at fault. A cancelled check
-keeps it: the next reset stops what it left running. After 6 h unused the device is retired.
-Retired devices join the per-job lifecycle: released, shut down, then deleted (operations).
+keeps it: the next reset stops what it left running. After 6 h unused a device is retired,
+unless `prepareWithin` keeps one for the next check (below). Retired devices join the per-job
+lifecycle: released, shut down, then deleted (operations).
 Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
 
-Simulators are named `eve-warm-<job that created it>`; exact UDID ownership is persisted before
-boot. The worker retries pending cleanup after a configurable idle period, with crash leases
+Simulator runtimes before iOS 27 also need a **dyld shared cache** that CoreSimulator keeps on the
+Mac per macOS build and runtime build (`/Library/Developer/CoreSimulator/Caches/dyld`). Apple has it
+rebuilt after a macOS update or a runtime install (Xcode 16.2 release notes), and lists a failed first
+boot after a macOS update as a known issue (Xcode 26.1). Booting without it does not build it: every
+process loads iOS for itself, and the 4-minute boot limit may fail. So before a check takes its
+device, eve looks for the files; if they are positively missing it runs `simctl runtime
+dyld_shared_cache update <runtime>`, under a lock, for at most 10 minutes and once per server
+process, and says so in an event. The server also does this while idle, for the runtime the next
+check would pick, if checks have used Simulators here (below). A state it cannot tell,
+or a failed build, changes nothing: the check goes on. A device that is already booted gains
+nothing until its next boot. The build comes before the boot, never beside it: on GitHub's Macs
+(December 2026) it took about 3 minutes or less alone, but 12 and 23 with a Simulator of the same
+runtime booting without the cache. A cancelled check leaves it running in CoreSimulator, and the next one
+joins it.
+
+**Prepared while idle.** A check that found no booted device used to boot one itself: the first
+of the day, after 50 checks, after a retirement, after the Mac restarted. The server now does so
+beforehand. One idle routine runs after a start, once the jobs that ran have ended, and hourly. It
+picks what a check like the last one would (`PickSimulator`), builds that runtime's dyld shared
+cache if it is missing, and only then sees to the device: if that is missing, stopped or worn (50
+checks), it makes or boots one. If the cache is still missing, it boots nothing. The policy for the
+device (the cache only waits until nothing is queued or running):
+
+- Only if a check used a Simulator within `simulators.prepareWithin` (default 6 h, as long as a used
+  device stays booted anyway, so nothing stays booted longer than without this; `0s` turns it off).
+  Set longer, say `24h`, it also keeps that one device booted for as long, so that the first check
+  of a day finds it, for 2 to 3 GB of memory overnight; other devices still go after 6 h, and so
+  does this one under memory pressure or on battery.
+- In macOS's background band (`setpriority(PRIO_DARWIN_BG)` on the device's `launchd_sim`, which its
+  processes inherit), so that a job that comes meanwhile goes first; a device that can't be put there
+  is stopped again. On a 3-core GitHub Mac (December 2026) a trivial `exec` took 46 and 121 s during
+  a first boot at normal priority, and 0.3 to 0.6 s during one in the background. A check takes its
+  device out before it uses it, or makes a new one.
+- At most one, and not while a retired device has yet to shut down; only with nothing queued or
+  running (`eve run` included); never under memory pressure
+  (`kern.memorystatus_vm_pressure_level`) or on battery (`pmset`). It looks again in a minute.
+- It never holds the host lock, and the lifecycle lock only for single `simctl` commands. The
+  device is recorded before it boots, so a check that wants one takes over the boot in progress
+  by the usual path. Other jobs leave the boot alone: once booted, it is a warm device like the one
+  every check leaves behind.
+
+Simulators are named `eve-warm-<job that created it>` (`eve-warm-after-<last job>` when prepared);
+exact UDID ownership is persisted before boot. The worker retries pending cleanup after a configurable idle period, with crash leases
 released only after job recovery. Names alone never establish ownership. Timed borrow leases
 (`renew --for`, capped by the server) support another workflow or a human; settled records never
 trigger another shutdown after an external boot.
@@ -764,7 +825,7 @@ explicitly.
   expiry (warn at 30 days), WWDR G3 present, Xcode version and license, **time since the last
   successful signing** (there is no cheap "Xcode account signed in" probe; warn after 14 days),
   ASC key valid and agreements accepted (403 `REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`), devices
-  paired, disk space, Metal toolchain, `/usr/bin/rsync` first.
+  paired, disk space, the newest iOS runtime's dyld shared cache (§6.5), Metal toolchain, `/usr/bin/rsync` first.
 - New-app bootstrap stays a human checklist in `docs/new-app.md` for v1 (all four apps exist).
 
 ## 7. Configuration
@@ -951,7 +1012,7 @@ eve version
 | `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted; streamed, up to the size the log had when asked |
 | `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat; clients reconnect when they stop for 45 s; ends at server shutdown |
 | `GET` | `/v1/jobs/{id}/artifacts/{name}` | |
-| `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1` |
+| `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1`; a job in `waiting_for_device` ends at once |
 | `GET` | `/v1/jobs/{id}/size` | full size report and diff |
 | `POST` | `/v1/jobs/{id}/confirm` | `{reason}`; only in `awaiting_confirmation` |
 | `POST` | `/v1/jobs/{id}/reject` | only in `awaiting_confirmation` |
