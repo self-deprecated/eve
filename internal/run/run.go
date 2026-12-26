@@ -52,10 +52,24 @@ type Runner interface {
 type Exec struct {
 	// Grace is how long a cancelled process group gets after SIGINT before SIGKILL.
 	Grace time.Duration
-	// OutputDelay bounds how long Run waits for the command's output after it exits (default
-	// 10 s). A grandchild that left the process group (xcodebuild's `simctl diagnose` does)
-	// can hold the output pipe open long after the command itself is gone.
+	// OutputDelay is the longest Run waits, after the command exited, for output of a child that
+	// outlived it and holds the pipe (default 10 s). It stops sooner once the pipe stays empty.
 	OutputDelay time.Duration
+}
+
+// quietFor is how long the output pipe must stay empty, after the command exited, before Run
+// stops waiting for a surviving child. One still in the command's group (`work &`, a shell's
+// `> >(tee log)`) may be about to write something that belongs to the output; one that left the
+// group is a daemon. After a cancel the group is killed when the wait ends, so what is left of it
+// keeps the whole delay to finish what it does on SIGINT.
+func quietFor(ctx context.Context, pgid int, delay time.Duration) time.Duration {
+	switch {
+	case !groupAlive(pgid):
+		return 500 * time.Millisecond
+	case ctx.Err() != nil:
+		return delay
+	}
+	return 2 * time.Second
 }
 
 // Run starts c in a new process group and waits for it. A non-zero exit is reported in
@@ -81,24 +95,37 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	cmd.Stdout = c.Stdout
 	cmd.Stderr = c.Stderr
 	newGroup(cmd)
-	cmd.WaitDelay = e.OutputDelay
-	if cmd.WaitDelay == 0 {
-		cmd.WaitDelay = 10 * time.Second
+	delay := e.OutputDelay
+	if delay == 0 {
+		delay = 10 * time.Second
+	}
+	cmd.WaitDelay = delay
+	out, err := pipeOutputs(cmd, func() time.Duration { return quietFor(ctx, cmd.Process.Pid, delay) })
+	if err != nil {
+		return Result{ExitCode: -1}, fmt.Errorf("start %s: %w", c.Name, err)
 	}
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		out.abort()
 		return Result{ExitCode: -1}, fmt.Errorf("start %s: %w", c.Name, err)
 	}
+	out.start()
 	pgid := cmd.Process.Pid
 	if c.OnStart != nil {
 		c.OnStart(pgid)
 	}
-	done := make(chan error, 1)
+	exited, done := make(chan struct{}), make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
+		close(exited)
+		giveUp := time.Now().Add(delay)
 		if errors.Is(err, exec.ErrWaitDelay) {
-			err = nil // the command succeeded; only an escaped grandchild's output was cut off
+			err = nil // the command succeeded; only a surviving child held its input or output
+			giveUp = time.Now()
+		}
+		if outErr := out.finish(giveUp); err == nil {
+			err = outErr
 		}
 		done <- err
 	}()
@@ -108,12 +135,7 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	case waitErr = <-done:
 	case <-ctx.Done():
 		interruptGroup(pgid)
-		select {
-		case waitErr = <-done:
-		case <-time.After(grace):
-			killGroup(pgid)
-			waitErr = <-done
-		}
+		waitErr = waitInterrupted(pgid, grace, exited, done)
 		// The leader is gone; make sure nothing else in its group survives.
 		killGroup(pgid)
 		res := Result{ExitCode: exitCode(waitErr), Pgid: pgid, Duration: time.Since(start)}
@@ -128,6 +150,33 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 		return res, waitErr
 	}
 	return res, nil
+}
+
+// waitInterrupted waits for an interrupted command and kills its group after grace, or once the
+// command exited and all that is left of its group ignores SIGINT: a shell starts `work &` that
+// way, so it would hold the output open for the whole delay only to be killed then.
+func waitInterrupted(pgid int, grace time.Duration, exited <-chan struct{}, done <-chan error) error {
+	kill := time.After(grace)
+	var tick <-chan time.Time
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-kill:
+			killGroup(pgid)
+			return <-done
+		case <-exited:
+			exited = nil
+			t := time.NewTicker(100 * time.Millisecond)
+			defer t.Stop()
+			tick = t.C
+		case <-tick:
+			if allIgnoreSIGINT(pgid) {
+				killGroup(pgid)
+				return <-done
+			}
+		}
+	}
 }
 
 // KillGroup stops a process group that is not a child of this process (an orphan from a
