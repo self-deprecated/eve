@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
@@ -201,6 +203,26 @@ func TestAnUnfinishedBuildIsNotReliedOn(t *testing.T) {
 			h.expect(api.StateFailed, "clean check.work: A.swift B.swift")
 			h.expect(api.StateSucceeded, "check.work: A.swift B.swift")
 			h.expect(api.StateSucceeded, "check.work: ")
+		})
+	}
+}
+
+func TestAHungIncrementalBuildIsStoppedOnceAndNotReliedOn(t *testing.T) {
+	for _, exit := range []int{65, 143} { // xcodebuild ends itself when told to stop, or is killed
+		t.Run(fmt.Sprint(exit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // its clock skips the hour, and a slow disk takes none of it
+				h := newBuildHarness(t)
+				h.expect(api.StateSucceeded, "clean check.work: A.swift B.swift")
+				h.x.outcomes = append(h.x.outcomes, func(string) (string, int, error) {
+					time.Sleep(2 * time.Hour)
+					return "", exit, nil
+				})
+				j := h.expect(api.StateFailed, "check.work: ")
+				if f := j.Result.Failure; f == nil || f.Class != "check.timeout" || len(j.Result.Notes) != 0 {
+					t.Fatalf("%+v %+v", f, j.Result.Notes)
+				}
+				h.expect(api.StateSucceeded, "check.work: A.swift B.swift")
+			})
 		})
 	}
 }

@@ -44,7 +44,8 @@ func (d *Deps) prepareIncremental(jc *queue.JobCtx, verb api.Verb, sel xcode.Sel
 
 // build runs one xcodebuild that builds, logging to path. If it relied on earlier builds and the
 // build itself fails, it runs once more without them, unless the errors are plainly the new code's.
-// from is where the last run's output starts in the log.
+// from is where the last run's output starts in the log. An xcodebuild that returns errHandled has
+// ended the job, so nothing runs after it.
 func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) error) (from int64, err error) {
 	t := ws.tree
 	if t == nil {
@@ -61,7 +62,7 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 	start := logSize(path)
 	err = d.writeLog(ws, path, xcodebuild)
 	ended, failing := d.built(ws, path, start, err)
-	if err == nil || !t.Incremental() || ws.jc.Ctx.Err() != nil || ended && failing == nil {
+	if err == nil || errors.Is(err, errHandled) || !t.Incremental() || ws.jc.Ctx.Err() != nil || ended && failing == nil {
 		return 0, err
 	}
 	again := "compiling every source file again"
@@ -85,7 +86,7 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 	})
 	_, failing = d.built(ws, path, from, err)
 	switch {
-	case ws.jc.Ctx.Err() != nil:
+	case ws.jc.Ctx.Err() != nil, errors.Is(err, errHandled):
 	case failing != nil:
 		d.noteBuild(ws, "The incremental build failed, and so did "+again+".")
 	default:
@@ -147,6 +148,9 @@ func (d *Deps) loggedBuild(ws *workspace, xcodebuild func(io.Writer) error) erro
 	from, err := d.build(ws, path, xcodebuild)
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, errHandled) {
+		return err
 	}
 	if errors.Is(ws.jc.Ctx.Err(), context.Canceled) {
 		return ws.jc.Ctx.Err()
