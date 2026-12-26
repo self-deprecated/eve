@@ -52,7 +52,8 @@ type Queue struct {
 	// Slots is how many jobs run at once (at least one).
 	Slots int
 	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
-	// goes before other checkouts' (docs/design.md §5.6).
+	// goes before other checkouts' (docs/design.md §5.6). After a device job it is at most
+	// installHold.
 	PhoneHold time.Duration
 
 	kick     chan struct{}
@@ -67,6 +68,10 @@ type Queue struct {
 	hostUnlock func()
 	jobs       sync.WaitGroup
 }
+
+// installHold is how long the phone stays with a checkout after a device job: time to see the
+// result and submit an exec for the app just installed. An install by itself starts no session.
+const installHold = time.Minute
 
 // phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
 // ended, until a moment after.
@@ -257,7 +262,10 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		return false
 	}
 	if phone {
-		q.phone = phoneUse{busy: true}
+		if q.phone.workspace != j.Workspace {
+			q.phone = phoneUse{}
+		}
+		q.phone.busy = true // what is left of its own checkout's hold still counts afterwards
 	}
 	q.mu.Unlock()
 	j = cur
@@ -268,10 +276,15 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		q.mu.Lock()
 		q.slots[slot] = ""
 		if phone {
+			held := q.phone.until
 			q.phone = phoneUse{}
 			if j.Workspace != "" && q.PhoneHold > 0 && ctx.Err() == nil {
-				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
-				time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
+				hold := q.PhoneHold
+				if !j.Request.Options.Phone {
+					hold = max(min(hold, installHold), time.Until(held))
+				}
+				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(hold)}
+				time.AfterFunc(hold, q.Kick) // another checkout's phone job may start then
 			}
 		}
 		q.mu.Unlock()
