@@ -466,6 +466,18 @@ func ClientDir() string {
 	return ExpandHome("~/.config/eve")
 }
 
+// StateDir is where the client keeps what it remembers between runs: $EVE_STATE_DIR, else
+// $XDG_STATE_HOME/eve, else ~/.local/state/eve.
+func StateDir() string {
+	if d := os.Getenv("EVE_STATE_DIR"); d != "" {
+		return d
+	}
+	if x := os.Getenv("XDG_STATE_HOME"); x != "" {
+		return filepath.Join(x, "eve")
+	}
+	return ExpandHome("~/.local/state/eve")
+}
+
 // LoadClient reads client.yml; a missing file yields an empty config.
 func LoadClient() (*Client, error) {
 	var c Client

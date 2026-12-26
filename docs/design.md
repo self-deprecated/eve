@@ -341,6 +341,33 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
   `node_modules/`, `.env*`, `*.p8`, `*.p12`, `*.mobileprovision`, `*.pem`, `*.key`), as
   `tar.zst`, sends `HEAD /v1/sources/<sha256>`, and `PUT`s only if the server lacks it.
   Provenance (commit, dirty flag, branch) travels with the job. This replaces Driver's `sync.sh`.
+- **Only changes travel after the first upload.** The client remembers what the last archive the
+  server accepted from this checkout held (`~/.local/state/eve/uploads/`: path, mode, size, SHA-256
+  and symlink target of every entry). It still reads, hashes and packs the whole tree every time,
+  then sends a *delta*: an archive of the entries that are new or differ, plus a marker for each
+  one that is gone. The server merges it into the stored base and compresses the result again
+  exactly as the client did, so the rebuilt archive must hash to the very digest a full upload
+  would have. One check thus covers every path, mode and byte, and joining (§5.4), retention and
+  extraction see no difference, and no manifest, however wrong, can make a job build another tree:
+  the digest it is submitted under is that of the archive just packed.
+  The client sends the whole archive instead when it has no usable
+  record, it talks to the build Mac's own loopback address, the server compresses differently
+  (below), the delta is over an eighth of the archive (or 64 MB), or the
+  server refuses it for any reason (base pruned, digest differs, too busy). A delta whose
+  connection breaks is retried once.
+- A delta and its base are hostile input like any upload: the merge applies extraction's path,
+  type, symlink, secret and size rules, caps both decompressed streams, streams file content, and
+  publishes nothing unless the digest matches.
+- **Deltas that fail cost little.** All attempts for one submit together stay within that eighth, so
+  it never sends more than 1/8 more than a whole upload, plus headers. The digest depends on the
+  compressor's exact output, so each side hashes a small sample archive it compresses itself
+  (`source.DeltaFormat`; `deltaFormat` in `/v1/version`, not an API level, because nothing depends on
+  it) and the client sends deltas only when the two agree. If one is refused all the same, or fails
+  while the whole archive gets through, that checkout sends whole archives for 24 hours. A pruned
+  base (404) and a busy server (503) don't count.
+- **Rebuilding yields to builds:** one at a time, each at most 60 s and stopped when the client goes
+  away; at most eight deltas are received or waiting, for up to 5 s; none are taken with under 5 GB
+  of disk free. Beyond that the answer is 503 and the client uploads whole.
 - Before uploading anything, the client runs the **source check** (§6.7.1) and refuses with exit
   76 if the tree looks like an incomplete `.gitignore`.
 - **Extraction is hostile-input safe:** reject absolute paths, `..`, device files and symlinks that
@@ -801,6 +828,7 @@ eve version
 | Method | Path | Notes |
 |---|---|---|
 | `HEAD` / `PUT` | `/v1/sources/{sha256}` | 200/404; `PUT` body `application/zstd`, digest verified |
+| `POST` | `/v1/sources/{sha256}/delta?base={sha256}` | makes the source from a stored one and a delta (§6.1); 404 `unknown_base`, 503 `busy`, 422 `bad_delta` without a reason (it is in the server log); offered when `/v1/version` has `deltaFormat` |
 | `POST` | `/v1/jobs` | `{app, verb, source:{sha256\|path}, options, notifyUrls[], idempotencyKey}` → `201 {id}` (or `200` for an existing job) |
 | `GET` | `/v1/jobs` | filters `app`, `state`, `limit` |
 | `GET` | `/v1/jobs/{id}` | result document |
@@ -893,7 +921,10 @@ Stated plainly, as slipway does:
   accepts inbound webhooks.
 - Secrets are read on the server, written only to the job's 0600 `secrets.xcconfig`, redacted from
   stored and served logs, results and artifacts, and never returned by the API.
-- Uploaded archives are treated as hostile input during extraction (§6.1).
+- Uploaded archives are treated as hostile input during extraction (§6.1), and so are deltas and
+  their bases. A token can name a base it never uploaded, if it knows the digest, and learns
+  whether a guessed tree equals the result. That is less than it can do already: job results show
+  source digests to every token, and any token can run a job on any stored source.
 - **The Spaceship cookie `eve apple login` caches is a full Apple account session** on that client
   machine (§20): whoever can read `~/.config/eve/apple/` can act as the user on the developer
   portal and App Store Connect until Apple expires it. It is kept 0600 in a 0700 directory and
