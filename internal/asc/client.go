@@ -57,6 +57,8 @@ type Client struct {
 	mu     sync.Mutex
 	tok    string
 	tokExp time.Time
+	rate   Rate
+	denied int // 429s in a row, for the pause when Apple names none
 }
 
 // New builds a client from the server's ASC key configuration, loading the .p8 key.
@@ -213,6 +215,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if attempts <= 0 {
 		attempts = defaultAttempts
 	}
+	if ctx.Value(singleTry{}) != nil {
+		attempts = 1
+	}
 	backoff := c.Backoff
 	if backoff <= 0 {
 		backoff = defaultBackoff
@@ -287,6 +292,7 @@ func (c *Client) once(ctx context.Context, method, path string, payload []byte) 
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	c.observe(resp.StatusCode, resp.Header)
 	return resp.StatusCode, resp.Header, data, nil
 }
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Ready TestFlight builds are noticed sooner
+- While App Store Connect reports plenty of request allowance, a parked build is checked every
+  10 s (15 s after 10 minutes) instead of every 30 s (2 min). All parked jobs share a quarter of
+  the hourly allowance; as it runs low, or when Apple does not report it, the old pace applies.
+- A 429 from App Store Connect now pauses every parked job's checks, not only the one refused.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

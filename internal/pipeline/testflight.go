@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -21,12 +23,15 @@ import (
 
 // Testflight archives, size-checks, uploads and follows a build until internal testers can
 // install it (docs/design.md §6.3).
-type Testflight struct{ *Deps }
+type Testflight struct {
+	*Deps
+	watchers atomic.Int32 // jobs in Watch, which share the polling budget
+}
 
 // NewTestflight returns the testflight pipeline.
 func NewTestflight(d *Deps) *Testflight {
 	d.defaults()
-	return &Testflight{d}
+	return &Testflight{Deps: d}
 }
 
 // uploadIntent is persisted before delivery so a crash mid-upload is reconciled, never blindly
@@ -336,14 +341,29 @@ func (t *Testflight) Watch(jc *queue.JobCtx) error {
 		}
 		appID = id
 	}
+	t.watchers.Add(1)
+	defer t.watchers.Add(-1)
 	start := t.Now()
 	invisibleChecked := false
+	first := true
+	misses := 0 // lookups in a row that App Store Connect did not answer
 	for {
 		if !jc.Job.DeadlineAt.IsZero() && t.Now().After(jc.Job.DeadlineAt) {
 			return jc.Fail("asc.processing_deadline", "App Store Connect did not finish processing the build in time.",
 				"Check the build in App Store Connect; eve stopped watching.", nil)
 		}
-		b, err := t.ASC.FindBuild(jc.Ctx, appID, jc.Job.BuildVersion, jc.Job.BuildNumber)
+		if pause := t.ASC.Rate().RetryAt.Sub(t.Now()); pause > 0 {
+			// Apple turned a request of this key away, perhaps another job's: nobody asks until then.
+			pause += rand.N(pollEvery)
+			if !jc.Job.DeadlineAt.IsZero() {
+				pause = min(pause, jc.Job.DeadlineAt.Sub(t.Now())+time.Second)
+			}
+			if err := t.Sleep(jc.Ctx, pause); err != nil {
+				return nil
+			}
+			continue
+		}
+		b, err := t.ASC.FindBuild(asc.SingleTry(jc.Ctx), appID, jc.Job.BuildVersion, jc.Job.BuildNumber)
 		if err != nil {
 			if jc.Ctx.Err() != nil {
 				return nil
@@ -351,7 +371,11 @@ func (t *Testflight) Watch(jc *queue.JobCtx) error {
 			if asc.IsAgreement(err) {
 				return jc.NeedsHuman(api.HumanAcceptAgreement, "App Store Connect needs an agreement accepted", "https://appstoreconnect.apple.com/agreements", nil)
 			}
-			jc.Note("App Store Connect lookup failed (" + err.Error() + "); retrying")
+			misses++
+			// A blip the next tries get past is not worth a note.
+			if misses >= quietMisses || !errors.Is(err, asc.ErrUnavailable) || t.Now().Before(t.ASC.Rate().RetryAt) {
+				jc.Note("App Store Connect lookup failed (" + err.Error() + "); retrying")
+			}
 		} else if b == nil && !invisibleChecked && t.Now().Sub(start) > t.ReconcileWindow {
 			invisibleChecked = true
 			if r, err := t.ASC.ReconcileUntil(jc.Ctx, appID, jc.Job.BuildVersion, jc.Job.BuildNumber, time.Second, time.Second); err == nil && r.Status == asc.AllFailed {
@@ -363,9 +387,23 @@ func (t *Testflight) Watch(jc *queue.JobCtx) error {
 				return err
 			}
 		}
-		wait := 30 * time.Second
-		if t.Now().Sub(start) > 10*time.Minute {
-			wait = 2 * time.Minute
+		age := t.Now().Sub(start)
+		wait := conservativePoll(age)
+		switch {
+		case err == nil:
+			misses = 0
+			if mayBeReadySoon(b) {
+				wait = pollInterval(age, t.ASC.Rate(), int(t.watchers.Load()))
+			}
+		case errors.Is(err, asc.ErrUnavailable) && misses < quietMisses:
+			wait = min(wait, missBackoff<<(misses-1))
+		}
+		if first {
+			// Watchers that start together, as after a restart, each get their own moment to ask.
+			first = false
+			wait = rand.N(wait) + 1
+		} else {
+			wait += rand.N(wait/10 + 1) // and drift apart when they still meet
 		}
 		if err := t.Sleep(jc.Ctx, wait); err != nil {
 			return nil // shutting down; a later watcher resumes from the persisted state

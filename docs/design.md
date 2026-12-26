@@ -386,9 +386,22 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    for every app, §18). Success is never taken from the exit code alone: it is
    confirmed through ASC (§5.5). A duplicate error is treated as "already uploaded" and goes to
    reconciliation, not to failure.
-5. **Processing** (watcher). Poll every 30 s, backing off to 2 min after 10 min, using the ported
-   mapping: `VALID` → distributing; `INVALID` or `FAILED` → `rejected` with Apple's reasons;
-   `PROCESSING` → keep waiting.
+5. **Processing** (watcher). Poll using the ported mapping: `VALID` → distributing; `INVALID` or
+   `FAILED` → `rejected` with Apple's reasons; `PROCESSING` → keep waiting. The pace follows the
+   key's allowance, which Apple counts over a rolling hour and reports on every response
+   (`X-Rate-Limit: user-hour-lim:…;user-hour-rem:…;`):
+   - With at least half of it left, every 10 s, and every 15 s after 10 min. All watchers together
+     stay within a quarter of the hourly limit, so each slows down as more jobs are parked.
+   - Below half, slow down smoothly; from a quarter down, or when the header is missing or
+     unreadable, every 30 s and every 2 min after 10 min. The pace is never slower than that (plus
+     up to 10 % jitter), so from about eight fresh jobs on it is all there is, whatever its share.
+   - The same slow pace while the build is not listed yet or is in export compliance review.
+   - A 429 stops every watcher until its `Retry-After`; without one, for 1 min, doubled each time,
+     at most 1 h. A 5xx with `Retry-After` stops them for up to 2 min.
+   - Each watcher's first wait is random, so those resumed together do not ask together.
+
+   10 s/15 s is the knee: for one job, 10 → 5 s saves 3 s of delay for some 260 more requests an
+   hour. Until 2026-12 the pace was always 30 s/2 min.
 6. **Distributing.** `internalBuildState`:
    `READY_FOR_BETA_TESTING`/`IN_BETA_TESTING` → add to the configured internal group unless it
    distributes automatically, set "What to Test" from `--notes` or the commit subject (a role
