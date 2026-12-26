@@ -185,7 +185,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
   eve.db                          SQLite (WAL): jobs, events, outbox, build_numbers, tokens
   eve.lock                        flock shared by `serve` and `eve run` for the allocator and worker
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
-  derived/<app>/<verb>/           persistent DerivedData per app and verb (-2 … for jobs at once, §5.6)
+  derived/<app>/<verb>/           persistent DerivedData per app and verb (and -2 …, §5.6)
   derived/<app>/<verb>.work/      check, device: the source tree it was last built from (src/), and
                                   what eve knows about the pair (state.json)
   jobs/<id>/                      workspace (src/), logs/, artifacts/, secrets.xcconfig (0600),
@@ -198,7 +198,7 @@ Retention (the worker applies it at most hourly; unfinished jobs are never touch
 a job ends, its directory keeps only `logs/`, `artifacts/` and its bundle manifest (the workspace,
 unpacked upload, archive and build products go); after 30 days the directory goes too, except a
 baseline job's manifest. Uploads no unfinished job needs go after 7 days without use (a client's
-"already uploaded?" check counts as use). `derived/` has up to `slots` caches per app and verb and is kept,
+"already uploaded?" check counts as use). `derived/` has up to `derivedDirs` caches per app and verb and is kept (extra ones: §5.6),
 except that a source tree beside it goes after 7 days without a job.
 Job rows stay in the database. Measured before retention existed: 5.3 GB after ~30 jobs.
 
@@ -319,6 +319,15 @@ What jobs running at once must not share:
   compile everything anyway (a build cut short, a restart, the daily clean) counts as unused. There
   are as many as slots, so one is always free and the choice never keeps a job waiting. Keeping it
   is not enough for an incremental build: see below.
+
+  Checkouts that take turns would still replace each other's trees, so an app and verb may have more
+  directories than slots, up to `derivedDirs` (default 4). Only a checkout that comes back within a
+  day and finds its tree replaced gets one: first a directory that would compile everything anyway,
+  then an extra one, then the least recently used. A new checkout gets none, because it mostly
+  follows one that is done, whose last build is closer to it than nothing; so an app worked on from
+  one checkout at a time never has more than one per slot. No extra one is added with less than
+  40 GB free. After a job, those above the limit or unused for 7 days go, and with less than 20 GB
+  free all of them, least recently used first, until there is more.
 - *Simulators.* A check takes a warm device (§6.5) that no unfinished job has; if every warm
   device for its type and runtime is in use, it makes another, so the pool grows to as many
   checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.

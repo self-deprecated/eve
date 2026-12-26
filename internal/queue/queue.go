@@ -51,6 +51,10 @@ type Queue struct {
 	Maintain func(context.Context)
 	// Slots is how many jobs run at once (at least one).
 	Slots int
+	// DerivedDirs is how many derived data directories an app and verb may have; at least Slots.
+	DerivedDirs int
+	// FreeDisk returns the free bytes on dir's filesystem, if known; nil: never.
+	FreeDisk func(dir string) (uint64, bool)
 	// PhoneHold keeps the phone for the checkout whose phone job just ended, so its next phone job
 	// goes before other checkouts' (docs/design.md §5.6).
 	PhoneHold time.Duration
@@ -59,8 +63,8 @@ type Queue struct {
 	mu       sync.Mutex
 	running  map[string]*running // job id → cancel
 	watching map[string]bool
-	slots    []string        // job id in each slot, "" when free
-	derived  map[string]bool // derived data directories running jobs have
+	slots    []string          // job id in each slot, "" when free
+	derived  map[string]string // derived data directory a running job has → the job's checkout
 	phone    phoneUse
 	// lastPrune is when the worker last applied the retention rules (prune.go).
 	lastPrune time.Time
@@ -115,7 +119,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
 		OrphanGrace: 20 * time.Second, Slots: 1,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
-		derived: map[string]bool{},
+		derived: map[string]string{},
 	}
 }
 
@@ -252,6 +256,7 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	// The list may be stale: the job may have run and ended since (only this goroutine starts
 	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled.
 	cur, err := q.Store.Get(ctx, j.ID)
+	builtLately := err == nil && q.builtLately(ctx, cur)
 	q.mu.Lock()
 	if err != nil || cur.State != api.StateQueued {
 		slots[slot] = ""
@@ -261,7 +266,7 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 	if phone {
 		q.phone = phoneUse{busy: true}
 	}
-	derived := q.takeDerivedLocked(cur)
+	derived := q.takeDerivedLocked(cur, builtLately)
 	q.mu.Unlock()
 	j = cur
 	q.jobs.Add(1)
@@ -279,14 +284,16 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		}
 		q.mu.Unlock()
 		q.Kick() // fill the slot straight away
+		q.trimDerived(ctx)
 	}()
 	return true
 }
 
 // Exec runs one job synchronously on the calling goroutine (`eve run`).
 func (q *Queue) Exec(ctx context.Context, j store.Job) {
+	builtLately := q.builtLately(ctx, j)
 	q.mu.Lock()
-	derived := q.takeDerivedLocked(j)
+	derived := q.takeDerivedLocked(j, builtLately)
 	q.mu.Unlock()
 	q.exec(ctx, j, derived)
 }
