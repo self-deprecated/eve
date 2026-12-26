@@ -6,6 +6,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/asc"
 	"github.com/self-deprecated/eve/internal/config"
+	"github.com/self-deprecated/eve/internal/incremental"
 	"github.com/self-deprecated/eve/internal/queue"
 	"github.com/self-deprecated/eve/internal/run"
 	"github.com/self-deprecated/eve/internal/store"
@@ -141,17 +143,24 @@ type workspace struct {
 	project    string // .xcodeproj or .xcworkspace, relative to projectDir
 	secrets    []string
 	xcconfig   string
+	tree       *incremental.Tree // the source beside the derived data; nil: src is jobs/<id>/src
+	inputs     []byte            // what else the build depends on (tree.Ready)
 }
 
 // prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
 // generates the project and runs pre (docs/design.md §6.1–§6.2).
-func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
+func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) { return d.prepareAt(jc, nil) }
+
+func (d *Deps) prepareAt(jc *queue.JobCtx, tree *incremental.Tree) (*workspace, error) {
 	j := jc.Job
 	app, ok := d.Config.AppFor(j.App)
 	if !ok {
 		return nil, d.configErr(jc, fmt.Sprintf("app %s is no longer configured on the server", j.App))
 	}
-	ws := &workspace{jc: jc, src: filepath.Join(jc.Dir, "src"), app: app}
+	ws := &workspace{jc: jc, src: filepath.Join(jc.Dir, "src"), app: app, tree: tree}
+	if tree != nil {
+		ws.src = tree.Src
+	}
 	if err := os.MkdirAll(jc.Dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -192,8 +201,8 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 		}
 	}
 
+	settings := map[string]string{}
 	if len(app.Secrets) > 0 {
-		settings := map[string]string{}
 		for k, ref := range app.Secrets {
 			v, err := config.ResolveSecret(ref)
 			if err != nil {
@@ -205,6 +214,12 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 		ws.xcconfig = filepath.Join(jc.Dir, "secrets.xcconfig")
 		if err := xcode.WriteXCConfig(ws.xcconfig, settings); err != nil {
 			return nil, d.configErr(jc, err.Error())
+		}
+	}
+
+	if tree != nil {
+		if v, err := ws.tools.Version(jc.Ctx); err == nil {
+			ws.inputs, _ = json.Marshal([]any{devDir, v, app, settings, d.Config.Path, d.Config.Xcode})
 		}
 	}
 

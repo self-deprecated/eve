@@ -400,3 +400,15 @@ func TestOtherApps(t *testing.T) {
 		t.Errorf("settings without allow are inert: %v", err)
 	}
 }
+
+func TestIncrementalFor(t *testing.T) {
+	on, off := true, false
+	s := Server{Apps: map[string]App{"a": {}, "on": {Incremental: &on}, "off": {Incremental: &off}}}
+	if !s.IncrementalFor("a") || !s.IncrementalFor("on") || s.IncrementalFor("off") {
+		t.Error("on by default, off per app")
+	}
+	s.Incremental = &off
+	if s.IncrementalFor("a") || !s.IncrementalFor("on") {
+		t.Error("an app's own setting wins over the server's")
+	}
+}

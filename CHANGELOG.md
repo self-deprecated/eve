@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Incremental check and device builds
+- `check` and `device` compile only what changed since the slot's last build of the app. They used
+  to compile everything, because each job's source had a new path and new file times. Each derived
+  data directory now has one source directory beside it (`derived/<app>/<verb>.work/src`), and a file
+  that is the same byte for byte keeps its time. TestFlight archives still compile everything.
+- Everything compiles again after a build that was cancelled or killed. The derived data is emptied
+  when Xcode, the app's server settings or a secret changed, after a restart, and once a day. A
+  failed incremental build is repeated without the last builds' output unless its errors are all in
+  changed files. Events and an `incremental` note in the result say what happened.
+- `incremental: false` in server.yml, for all apps or for one, turns it off.
+- Script phases see `EVE_JOB`, the job's id.
+- `jobs/<id>/src` no longer exists for `check` and `device`.
+
 ### Uploads unpacked once
 - An upload is unpacked straight into the job's workspace. It used to be unpacked, then copied: a
   cheap clone on APFS, but every file written twice on other filesystems.

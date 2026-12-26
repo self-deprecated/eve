@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/self-deprecated/eve/internal/incremental"
 )
 
 // Retention (docs/design.md §4.3). A finished job's workspace (repository copy, unpacked upload,
@@ -14,7 +16,7 @@ import (
 const (
 	SlimAfter        = 24 * time.Hour      // then keep only logs, artifacts and the size manifest
 	DeleteAfter      = 30 * 24 * time.Hour // then delete the job directory (a baseline keeps its manifest)
-	SourceRetention  = 7 * 24 * time.Hour  // uploads no unfinished job needs
+	SourceRetention  = 7 * 24 * time.Hour  // uploads no unfinished job needs; trees kept for incremental builds
 	manifestFile     = "bundle-manifest.json.zst"
 	pruneEvery       = time.Hour
 	sourceUploadExt  = ".tar.zst"
@@ -26,8 +28,8 @@ var keptWhenSlim = map[string]bool{"logs": true, "artifacts": true, manifestFile
 
 // PruneStats says what one pass removed.
 type PruneStats struct {
-	Slimmed, Deleted, Sources int
-	Bytes                     int64
+	Slimmed, Deleted, Sources, Trees int
+	Bytes                            int64
 }
 
 // Prune applies the retention rules as of now.
@@ -96,6 +98,8 @@ func (q *Queue) Prune(ctx context.Context, now time.Time) (PruneStats, error) {
 			st.Sources++
 		}
 	}
+	trees, n := incremental.Prune(filepath.Join(q.DataDir, "derived"), now, SourceRetention)
+	st.Trees, st.Bytes = trees, st.Bytes+n
 	return st, nil
 }
 
@@ -110,8 +114,8 @@ func (q *Queue) prunePeriodically(ctx context.Context) {
 	switch {
 	case err != nil:
 		q.Log.Warn("prune", "err", err)
-	case st.Slimmed+st.Deleted+st.Sources > 0:
-		q.Log.Info("pruned", "slimmed", st.Slimmed, "deleted", st.Deleted, "sources", st.Sources, "mb", st.Bytes>>20)
+	case st.Slimmed+st.Deleted+st.Sources+st.Trees > 0:
+		q.Log.Info("pruned", "slimmed", st.Slimmed, "deleted", st.Deleted, "sources", st.Sources, "trees", st.Trees, "mb", st.Bytes>>20)
 	}
 }
 

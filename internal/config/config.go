@@ -36,6 +36,17 @@ type Server struct {
 	// Slots is how many jobs run at once (default 2). Each has its own derived data and Simulator;
 	// the paired iPhone is still one job at a time (docs/design.md §5.6).
 	Slots int `yaml:"slots"`
+	// Incremental lets check and device builds reuse what the slot's last build of the app compiled
+	// (default true); an app's own setting wins (docs/design.md §5.6).
+	Incremental *bool `yaml:"incremental"`
+}
+
+// IncrementalFor reports whether builds of app may reuse earlier ones.
+func (s *Server) IncrementalFor(app string) bool {
+	if a, ok := s.AppFor(app); ok && a.Incremental != nil {
+		return *a.Incremental
+	}
+	return s.Incremental == nil || *s.Incremental
 }
 
 // JobSlots is how many jobs run at once.
@@ -129,6 +140,8 @@ type App struct {
 	AllowExec  bool              `yaml:"allowExec"`
 	SizeGuard  *SizeGuard        `yaml:"sizeGuard"` // overrides the server defaults field by field
 	Device     string            `yaml:"device"`
+	// Incremental overrides the server's setting for this app.
+	Incremental *bool `yaml:"incremental"`
 }
 
 // Export holds ExportOptions that differ per app.
