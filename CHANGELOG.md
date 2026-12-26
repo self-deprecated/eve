@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Ready TestFlight builds are noticed sooner
+- While App Store Connect reports at least half of the key's hourly allowance left, parked jobs
+  are also checked between the regular polls (every 30 s, then 2 min), using at most a twentieth
+  of the hourly limit. With one job parked, eve usually notices a ready build in 10 to 15 s.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

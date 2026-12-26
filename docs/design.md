@@ -388,7 +388,11 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    reconciliation, not to failure.
 5. **Processing** (watcher). Poll every 30 s, backing off to 2 min after 10 min, using the ported
    mapping: `VALID` → distributing; `INVALID` or `FAILED` → `rejected` with Apple's reasons;
-   `PROCESSING` → keep waiting.
+   `PROCESSING` → keep waiting. While Apple is working on a listed build and reports at least half
+   of the key's hourly allowance left (`X-Rate-Limit`), look again between those polls, at least
+   10 s apart. All watchers together make at most a twentieth of the hourly limit in such early
+   looks, evenly spaced and in turn. They only add to the regular polls: none without a readable
+   allowance, and a failed one is neither retried nor noted.
 6. **Distributing.** `internalBuildState`:
    `READY_FOR_BETA_TESTING`/`IN_BETA_TESTING` → add to the configured internal group unless it
    distributes automatically, set "What to Test" from `--notes` or the commit subject (a role

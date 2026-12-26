@@ -21,12 +21,15 @@ import (
 
 // Testflight archives, size-checks, uploads and follows a build until internal testers can
 // install it (docs/design.md §6.3).
-type Testflight struct{ *Deps }
+type Testflight struct {
+	*Deps
+	early earlyLooks
+}
 
 // NewTestflight returns the testflight pipeline.
 func NewTestflight(d *Deps) *Testflight {
 	d.defaults()
-	return &Testflight{d}
+	return &Testflight{Deps: d}
 }
 
 // uploadIntent is persisted before delivery so a crash mid-upload is reconciled, never blindly
@@ -367,7 +370,13 @@ func (t *Testflight) Watch(jc *queue.JobCtx) error {
 		if t.Now().Sub(start) > 10*time.Minute {
 			wait = 2 * time.Minute
 		}
-		if err := t.Sleep(jc.Ctx, wait); err != nil {
+		next := t.Now().Add(wait)
+		if err == nil {
+			if done, err := t.lookEarly(jc, appID, b, next); done || err != nil {
+				return err
+			}
+		}
+		if err := t.Sleep(jc.Ctx, next.Sub(t.Now())); err != nil {
 			return nil // shutting down; a later watcher resumes from the persisted state
 		}
 	}

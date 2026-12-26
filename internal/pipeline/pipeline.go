@@ -33,6 +33,7 @@ type ASC interface {
 	AddBuildToGroup(ctx context.Context, groupID, buildID string) error
 	SetWhatToTest(ctx context.Context, buildID, text string) (string, error)
 	TesterInviteState(ctx context.Context, appID, email string) (asc.TesterInvite, error)
+	Rate() asc.Rate
 }
 
 // Sources materializes a job's source.
