@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -26,6 +27,8 @@ type Client struct {
 	BaseURL string
 	Token   string
 	HTTP    *http.Client
+
+	fresh atomic.Pointer[http.Client] // replaces HTTP after an upload got stuck
 }
 
 // LocalServer is the server's default loopback address on the build host.
@@ -74,6 +77,13 @@ func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token, HTTP: &http.Client{Timeout: 0}}
 }
 
+func (c *Client) http() *http.Client {
+	if h := c.fresh.Load(); h != nil {
+		return h
+	}
+	return c.HTTP
+}
+
 // APIError is a non-2xx response.
 type APIError struct {
 	Status int
@@ -105,7 +115,7 @@ func (c *Client) req(ctx context.Context, method, path string, body io.Reader, c
 	if contentType != "" {
 		r.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -183,6 +193,9 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 	defer cancel()
 	resp, err := c.req(cctx, "HEAD", "/v1/sources/"+sha, nil, "")
 	if err != nil {
+		if ctx.Err() == nil && cctx.Err() != nil {
+			err = &ErrUnreachable{errors.New("no answer for 30s")}
+		}
 		return false, err
 	}
 	_ = resp.Body.Close()
@@ -193,33 +206,6 @@ func (c *Client) HasSource(ctx context.Context, sha string) (bool, error) {
 		return false, nil
 	}
 	return false, &APIError{Status: resp.StatusCode, Msg: "checking source"}
-}
-
-// PutSource uploads a packed source archive.
-func (c *Client) PutSource(ctx context.Context, sha string, r io.Reader, size int64) error {
-	return c.sendZstd(ctx, "PUT", "/v1/sources/"+sha, r, size)
-}
-
-// PostDelta has the server make the source sha out of the source base, which it already has, and
-// a delta (source.PackDelta).
-func (c *Client) PostDelta(ctx context.Context, sha, base string, r io.Reader, size int64) error {
-	return c.sendZstd(ctx, "POST", "/v1/sources/"+sha+"/delta?base="+base, r, size)
-}
-
-func (c *Client) sendZstd(ctx context.Context, method, path string, r io.Reader, size int64) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, r)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("Content-Type", "application/zstd")
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return &ErrUnreachable{err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	return decode(resp, nil)
 }
 
 // Submit creates a job.
@@ -477,7 +463,7 @@ func (c *Client) follow(ctx context.Context, id string, last *int64, onEvent fun
 	if *last > 0 {
 		r.Header.Set("Last-Event-ID", strconv.FormatInt(*last, 10))
 	}
-	resp, err := c.HTTP.Do(r)
+	resp, err := c.http().Do(r)
 	if err != nil {
 		return false, &ErrUnreachable{err}
 	}
