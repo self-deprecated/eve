@@ -38,7 +38,8 @@ func (p *Device) Run(jc *queue.JobCtx) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
-	ws, err := p.prepare(jc)
+	ws, done, err := p.prepareIncremental(jc, api.VerbDevice)
+	defer done()
 	if err != nil {
 		return swallow(err)
 	}
@@ -53,6 +54,7 @@ func (p *Device) Run(jc *queue.JobCtx) error {
 			return swallow(err)
 		}
 	}
+	done() // the app is the job's own copy: the source need not wait for the phone
 	return swallow(p.installAndLaunch(jc, ws, dev, app))
 }
 
@@ -103,12 +105,12 @@ func (p *Device) build(jc *queue.JobCtx, ws *workspace, kept string) (string, er
 	}
 	spec := xcode.DeviceSpec{
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, Configuration: configuration,
-		DerivedData: jc.DerivedData(api.VerbDevice), XCConfig: ws.xcconfig, Auth: auth,
+		DerivedData: jc.DerivedData(api.VerbDevice), XCConfig: ws.xcconfig, Auth: auth, Job: jc.Job.ID,
 	}
 	if err := jc.Enter(api.StateBuilding, "building "+configuration+" for the phone"); err != nil {
 		return "", err
 	}
-	if err := p.logged(ws, "build", api.StateBuilding, func(log io.Writer) error {
+	if err := p.loggedBuild(ws, func(log io.Writer) error {
 		return ws.tools.DeviceBuild(jc.Ctx, spec, log)
 	}); err != nil {
 		return "", err

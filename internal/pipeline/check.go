@@ -35,13 +35,14 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
-	ws, err := c.prepare(jc)
+	ws, done, err := c.prepareIncremental(jc, api.VerbCheck)
+	defer done()
 	if err != nil {
 		return swallow(err)
 	}
 	spec := xcode.SimSpec{
 		Dir: ws.projectDir, Project: ws.project, Scheme: ws.repo.Project.Scheme, XCConfig: ws.xcconfig,
-		DerivedData: jc.DerivedData(api.VerbCheck),
+		DerivedData: jc.DerivedData(api.VerbCheck), Job: jc.Job.ID,
 	}
 	groups, err := ws.repo.Check.TestGroupNames(jc.Job.Request.Options.Tests)
 	if err != nil {
@@ -54,7 +55,7 @@ func (c *Check) Run(jc *queue.JobCtx) error {
 	if err := jc.Enter(api.StateBuilding, "building for the Simulator"); err != nil {
 		return err
 	}
-	if err := c.logged(ws, "build", api.StateBuilding, func(log io.Writer) error {
+	if err := c.loggedBuild(ws, func(log io.Writer) error {
 		return ws.tools.SimulatorBuild(jc.Ctx, spec, log)
 	}); err != nil {
 		return swallow(err)
@@ -103,6 +104,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 	}
 	var tests *api.Tests
 	var testErr, sumErr error
+	var logFrom int64
 	var notRun []string
 	for i, group := range runs {
 		gspec := spec
@@ -115,8 +117,8 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 				jc.Note("testing group " + group)
 			}
 		}
-		_ = os.RemoveAll(gspec.ResultBundle)
-		testErr = c.writeLog(ws, logPath, func(log io.Writer) error {
+		logFrom, testErr = c.build(ws, logPath, func(log io.Writer) error {
+			_ = os.RemoveAll(gspec.ResultBundle)
 			if group != "" {
 				_, _ = fmt.Fprintf(log, "\n=== eve: test group %s ===\n", group)
 			}
@@ -152,7 +154,7 @@ func (c *Check) test(jc *queue.JobCtx, ws *workspace, spec xcode.SimSpec, groups
 		return jc.FailWith(testFailure(jc.Job.ID, tests), nil)
 	case testErr != nil:
 		// The tests did not compile, did not start, or crashed the runner.
-		c.failFromLog(jc, "test", api.StateTesting, logPath, testErr, ws.app)
+		c.failFrom(jc, "test", api.StateTesting, readFrom(logPath, logFrom), testErr, ws.app)
 		return errHandled
 	case sumErr != nil:
 		_ = jc.Fail("test.no_results", "the tests ran but left no readable result bundle: "+sumErr.Error(),
