@@ -23,9 +23,14 @@ type xcodebuildFake struct {
 	seen     map[string]int64
 	builds   []string // "<source dir>: <files compiled>", or "clean " before it
 	outcomes []func(dir string) (string, int, error)
+	tmp      []string // TMPDIR of every build
+	preTmp   []string // and of every pre command
 }
 
 func (x *xcodebuildFake) handle(c run.Cmd) (string, int, error) {
+	if c.Name == "/bin/zsh" {
+		x.preTmp = append(x.preTmp, tmpDir(c.Env))
+	}
 	switch {
 	case c.Name == "/usr/bin/xcode-select":
 		return "/Applications/Xcode.app/Contents/Developer\n", 0, nil
@@ -34,6 +39,7 @@ func (x *xcodebuildFake) handle(c run.Cmd) (string, int, error) {
 	case c.Name != "/usr/bin/xcodebuild" || c.Args[0] != "build":
 		return "", 0, nil
 	}
+	x.tmp = append(x.tmp, tmpDir(c.Env))
 	db := filepath.Join(c.Args[slices.Index(c.Args, "-derivedDataPath")+1], "Build", "Intermediates.noindex", "XCBuildData", "build.db")
 	b := ""
 	if !fileExists(db) {
@@ -137,6 +143,35 @@ func TestChecksCompileOnlyWhatChanged(t *testing.T) {
 	h.expect(api.StateSucceeded, "check.work: ")
 	h.cfg.Apps["screengate"] = config.App{BundleID: "y"}
 	h.expect(api.StateSucceeded, "clean check.work: A.swift B.swift")
+}
+
+// TestXcodebuildKeepsItsTempDir: with another TMPDIR Xcode resolves every package and plans the build
+// again. Commands from eve.yml still get the job's own.
+func TestXcodebuildKeepsItsTempDir(t *testing.T) {
+	h := newBuildHarness(t)
+	h.files["eve.yml"] = sourceYML + "pre: ['true']\n"
+	h.expect(api.StateSucceeded, "clean check.work: A.swift B.swift")
+	h.files["A.swift"] = "AAAA"
+	j := h.expect(api.StateSucceeded, "check.work: A.swift")
+	work := filepath.Join(h.q.DataDir, "derived", "screengate", "check.work", "tmp")
+	if a, b := h.x.tmp[0], h.x.tmp[1]; a != b || filepath.Dir(a) != work {
+		t.Errorf("%q then %q, want one in %s", a, b, work)
+	}
+	if want := filepath.Join(h.q.DataDir, "jobs", j.ID, "tmp"); h.x.preTmp[1] != want {
+		t.Errorf("pre got %q, want %q", h.x.preTmp[1], want)
+	}
+	// The build that checks a failed one starts over.
+	h.x.outcomes = append(h.x.outcomes, compileError("B.swift"))
+	h.expect(api.StateSucceeded, "check.work: ", "check.work: A.swift B.swift")
+	if a, b := h.x.tmp[2], h.x.tmp[3]; a != h.x.tmp[1] || b == a || filepath.Dir(b) != work {
+		t.Errorf("%q, then again with %q", a, b)
+	}
+	off := false
+	h.cfg.Incremental = &off
+	j, _ = h.check()
+	if want := filepath.Join(h.q.DataDir, "jobs", j.ID, "tmp"); h.x.tmp[4] != want {
+		t.Errorf("not incremental: %q, want %q", h.x.tmp[4], want)
+	}
 }
 
 func TestIncrementalBuildsCanBeTurnedOff(t *testing.T) {

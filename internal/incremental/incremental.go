@@ -59,6 +59,7 @@ type state struct {
 	Salt       string    `json:"salt"`
 	Inputs     string    `json:"inputs"`
 	Checkout   string    `json:"checkout"` // whose tree was built last
+	Temp       string    `json:"temp"`     // the name of xcodebuild's temporary directory: see TempDir
 }
 
 // cleanDue reports whether the derived data must be emptied before the next build, whatever changed.
@@ -128,6 +129,9 @@ func (t *Tree) open() error {
 	// From here until Built, a crash leaves a pair nobody may trust.
 	t.st.Built = false
 	if err := t.save(); err != nil {
+		return err
+	}
+	if err := removeAll(t.temp()); err != nil { // a killed job's
 		return err
 	}
 	if err := removeAll(t.prev()); err != nil {
@@ -222,10 +226,40 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 			return Plan{}, err
 		}
 	}
+	if !p.Incremental || !onlyCode(cur, prev, changed, time.Unix(stamp, 0)) {
+		t.st.Temp = newName()
+		if err := t.save(); err != nil {
+			return Plan{}, err
+		}
+	}
 	p.Files, p.Changed = cur.files(), changed
 	t.ready, t.incremental = true, p.Incremental
 	_ = removeAll(t.prev())
 	return p, nil
+}
+
+// TempDir makes and returns the temporary directory for xcodebuild, after Ready; "" if it can't be
+// made. It is empty for every job, but keeps its path while only code changes. The path matters:
+// Swift packages' manifests are evaluated again, and the build is planned again, whenever TMPDIR
+// differs. A manifest may look at other files, which nothing would notice, so whatever else in the
+// source changes (onlyCode), and any build that may not rely on earlier ones, gets a path not used before.
+func (t *Tree) TempDir() string {
+	if t.st.Temp == "" {
+		return ""
+	}
+	dir := filepath.Join(t.temp(), t.st.Temp)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return ""
+	}
+	return dir
+}
+
+func (t *Tree) temp() string { return filepath.Join(t.work, "tmp") }
+
+func newName() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // Recheck is what it takes to believe a failed incremental build.
@@ -267,7 +301,7 @@ func (t *Tree) Recheck(files []string) Recheck {
 
 // Again prepares one more build of the same tree that does not rely on earlier ones.
 func (t *Tree) Again(how Recheck, now time.Time) error {
-	t.incremental, t.st.Built = false, false
+	t.incremental, t.st.Built, t.st.Temp = false, false, newName()
 	if how == Clean {
 		return t.empty(now)
 	}
@@ -336,6 +370,7 @@ func (t *Tree) Close() {
 	}
 	t.closed = true
 	defer t.unlock()
+	_ = removeAll(t.temp())
 	if t.begun || !t.opened.Built {
 		return
 	}
@@ -409,7 +444,7 @@ func Discard(derived string) (removed bool, err error) {
 	if err := t.save(); err != nil {
 		return false, err
 	}
-	for _, p := range []string{derived, filepath.Join(work, "src"), filepath.Join(work, "src.tmp"), t.prev(), filepath.Join(work, stateFile)} {
+	for _, p := range []string{derived, filepath.Join(work, "src"), filepath.Join(work, "src.tmp"), t.prev(), t.temp(), filepath.Join(work, stateFile)} {
 		if err := removeAll(p); err != nil {
 			return false, err
 		}
@@ -453,7 +488,7 @@ func prune(work string, now time.Time, idle time.Duration, bytes *int64) bool {
 		return false
 	}
 	found := false
-	for _, name := range []string{"src", "src.tmp", "prev"} {
+	for _, name := range []string{"src", "src.tmp", "prev", "tmp"} {
 		p := filepath.Join(work, name)
 		if t, err := scan(p); err == nil {
 			found = true

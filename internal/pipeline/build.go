@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
@@ -56,6 +57,7 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 	if plan.Files > 0 {
 		ws.jc.Note(plan.String())
 	}
+	ws.useTempDir()
 	start := logSize(path)
 	err = d.writeLog(ws, path, xcodebuild)
 	ended, failing := d.built(ws, path, start, err)
@@ -75,6 +77,7 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 	if cerr := t.Again(how, d.Now()); cerr != nil {
 		return 0, cerr
 	}
+	ws.useTempDir()
 	from = logSize(path)
 	err = d.writeLog(ws, path, func(log io.Writer) error {
 		_, _ = fmt.Fprintf(log, "\n=== eve: the incremental build failed; %s ===\n", again)
@@ -89,6 +92,18 @@ func (d *Deps) build(ws *workspace, path string, xcodebuild func(io.Writer) erro
 		d.noteBuild(ws, "The incremental build failed, but "+again+" worked: the failure was eve's or Xcode's, not the code's. incremental: false in server.yml turns incremental builds off.")
 	}
 	return from, err
+}
+
+// useTempDir gives the commands from here on the temporary directory that belongs to the derived
+// data. If there is none they keep the job's, which works too but makes Xcode redo more.
+func (ws *workspace) useTempDir() {
+	dir := ws.tree.TempDir()
+	if dir == "" {
+		return
+	}
+	env := slices.DeleteFunc(slices.Clone(ws.env), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
+	ws.env = append(env, "TMPDIR="+dir)
+	ws.tools.Env = ws.env
 }
 
 // built records the end of an xcodebuild whose output starts at from. ended says that it ran to

@@ -186,6 +186,43 @@ func setTimes(cur, prev tree, stamp time.Time) (changed int, err error) {
 	return changed, err
 }
 
+// onlyCode reports whether the changed files, which setTimes gave stamp, are all Swift code or in an
+// Xcode project, and no others were added or removed: then no package manifest can come to another
+// result than for prev. Projects don't count because generating one leaves out what xcodebuild added
+// to the last one (Package.resolved).
+func onlyCode(cur, prev tree, changed int, stamp time.Time) bool {
+	for rel := range prev.entries {
+		if _, ok := cur.entries[rel]; !ok && !inProject(rel) {
+			return false
+		}
+	}
+	harmless := 0
+	for rel, e := range cur.entries {
+		name, project := filepath.Base(rel), inProject(rel)
+		if old, ok := prev.entries[rel]; !project && (!ok || old.mode != e.mode) {
+			return false
+		}
+		code := filepath.Ext(name) == ".swift" && !strings.HasPrefix(name, "Package")
+		if changed == 0 || !e.mode.IsRegular() || !project && !code {
+			continue
+		}
+		if fi, err := os.Lstat(filepath.Join(cur.root, rel)); err == nil && fi.ModTime().Equal(stamp) {
+			harmless++
+		}
+	}
+	return harmless == changed
+}
+
+// inProject reports whether rel is an Xcode project or workspace, or in one.
+func inProject(rel string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
+		if ext := filepath.Ext(part); ext == ".xcodeproj" || ext == ".xcworkspace" {
+			return true
+		}
+	}
+	return false
+}
+
 // sameBytes reports whether two files of the same size, listed as a and b, have the same
 // contents and did not change while they were read. Whatever goes wrong means no.
 func sameBytes(pathA, pathB string, a, b entry) bool {

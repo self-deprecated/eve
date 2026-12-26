@@ -592,6 +592,7 @@ func TestLookPrefersWhatSavesMost(t *testing.T) {
 func TestDiscard(t *testing.T) {
 	derived := filepath.Join(t.TempDir(), "check-2")
 	job(t, derived, abc(), "in", start)
+	mustWrite(t, filepath.Join(derived+WorkExt, "tmp", "x", "left"), "by a killed job")
 	tr := open(t, derived)
 	if removed, err := Discard(derived); removed || err != nil {
 		t.Fatalf("a job has it: %t, %v", removed, err)
@@ -600,7 +601,7 @@ func TestDiscard(t *testing.T) {
 	if removed, err := Discard(derived); !removed || err != nil {
 		t.Fatalf("%t, %v", removed, err)
 	}
-	for _, p := range []string{derived, filepath.Join(derived+WorkExt, "src")} {
+	for _, p := range []string{derived, filepath.Join(derived+WorkExt, "src"), filepath.Join(derived+WorkExt, "tmp")} {
 		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%s is still there", p)
 		}
@@ -610,5 +611,102 @@ func TestDiscard(t *testing.T) {
 	}
 	if p, _ := job(t, derived, abc(), "in", start.Add(time.Minute)); !p.Clean {
 		t.Errorf("the next build is %v", p)
+	}
+}
+
+// TestTempDirStaysOnlyWhileCodeChanges: Swift packages' manifests are not evaluated again while the
+// path stays, so it may not stay when one could come to another result.
+func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
+	derived := filepath.Join(t.TempDir(), "check")
+	files := map[string]string{"App/a.swift": "aaaa", "App/b.swift": "bbbb", "Kit/Package.swift": "pppp", "Kit/flag.txt": "cccc", "A.xcodeproj/project.pbxproj": "xxxx"}
+	now, inputs := start, "in"
+	build := func(built bool) string {
+		t.Helper()
+		now = now.Add(time.Minute)
+		tr := open(t, derived)
+		defer tr.Close()
+		if d := tr.TempDir(); tr.st.Temp == "" && d != "" {
+			t.Fatalf("%q before Ready", d)
+		}
+		put(t, tr.Src, files, now)
+		if _, err := tr.Ready([]byte(inputs), now); err != nil {
+			t.Fatal(err)
+		}
+		dir := tr.TempDir()
+		if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+			t.Fatalf("%q has %v, %v", dir, left, err)
+		}
+		mustWrite(t, filepath.Join(dir, "left"), "x")
+		fakeXcode{derived}.build(t, tr.Src, -1)
+		// xcodebuild adds this to the project, which the next job generates without it.
+		mustWrite(t, filepath.Join(tr.Src, "A.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"), "{}")
+		if built {
+			if err := tr.Built(true, nil, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	last, used := build(true), map[string]bool{}
+	for _, c := range []struct {
+		name string
+		do   func()
+		same bool
+	}{
+		{"nothing", func() {}, true},
+		{"code", func() { files["App/a.swift"] = "AAAA" }, true},
+		{"code of another size", func() { files["App/a.swift"] = "a"; files["App/b.swift"] = "b" }, true},
+		{"the project", func() { files["A.xcodeproj/project.pbxproj"] = "XXXX" }, true},
+		{"the project and code", func() { files["A.xcodeproj/project.pbxproj"] = "x"; files["App/a.swift"] = "xx" }, true},
+		{"a manifest", func() { files["Kit/Package.swift"] = "PPPP" }, false},
+		{"a versioned manifest", func() { files["Kit/Package@swift-6.0.swift"] = "x" }, false},
+		{"its contents", func() { files["Kit/Package@swift-6.0.swift"] = "y" }, false},
+		{"another file", func() { files["Kit/flag.txt"] = "CCCC" }, false},
+		{"another file and code", func() { files["Kit/flag.txt"] = "c"; files["App/a.swift"] = "c" }, false},
+		{"a new file", func() { files["Kit/new.swift"] = "x" }, false},
+		{"a renamed file", func() { delete(files, "Kit/new.swift"); files["Kit/old.swift"] = "x" }, false},
+		{"a file gone", func() { delete(files, "Kit/old.swift") }, false},
+		{"nothing again", func() {}, true},
+		{"a setting", func() { inputs = "other" }, false},
+	} {
+		c.do()
+		dir := build(true)
+		if (dir == last) != c.same {
+			t.Errorf("%s: %s after %s", c.name, dir, last)
+		}
+		if !c.same && used[dir] {
+			t.Errorf("%s: %s was used before", c.name, dir)
+		}
+		last = dir
+		used[dir] = true
+	}
+	if _, err := os.Stat(filepath.Dir(last)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("left behind after the job: %v", err)
+	}
+	cut := build(false) // not known to have ended
+	if dir := build(true); dir == cut {
+		t.Error("relied on a build that did not end")
+	}
+
+	tr := open(t, derived)
+	defer tr.Close()
+	put(t, tr.Src, files, now)
+	if _, err := tr.Ready([]byte(inputs), now); err != nil {
+		t.Fatal(err)
+	}
+	for _, how := range []Recheck{Recompile, Clean} {
+		before := tr.TempDir()
+		if err := tr.Again(how, now); err != nil {
+			t.Fatal(err)
+		}
+		if tr.TempDir() == before {
+			t.Errorf("building again (%d) kept %s", how, before)
+		}
+	}
+	// A directory that can't be made is no reason to fail.
+	mustWrite(t, tr.temp()+"x", "")
+	tr.work = tr.temp() + "x"
+	if d := tr.TempDir(); d != "" {
+		t.Errorf("%q can't exist", d)
 	}
 }

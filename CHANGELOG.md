@@ -105,6 +105,9 @@
   default 4) directories per app and verb. None is added with less than 40 GB free, and the extra ones
   go after a week unused, or with less than 20 GB free.
 - Script phases see `EVE_JOB`, the job's id.
+- xcodebuild keeps the same `TMPDIR` from job to job while only Swift code changes. A new one for
+  every job made it evaluate every Swift package's manifest and plan the whole build again.
+  Commands in eve.yml still get a directory of the job's own.
 - `jobs/<id>/src` no longer exists for `check` and `device`.
 
 ### Quick exec commands

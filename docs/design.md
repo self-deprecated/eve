@@ -188,7 +188,7 @@ one until it expires, §20); isolating one app's builds from another's credentia
   latest-build-<ASC app id>.json  what the last complete build-number lookup covered (§6.3); safe to delete
   derived/<app>/<verb>/           persistent DerivedData per app and verb (and -2 …, §5.6)
   derived/<app>/<verb>.work/      check, device: the source tree it was last built from (src/), and
-                                  what eve knows about the pair (state.json)
+                                  what eve knows about the pair (state.json); xcodebuild's tmp/
   jobs/<id>/                      workspace (src/), logs/, artifacts/, secrets.xcconfig (0600),
                                   bundle-manifest.json.zst (every file in the .app with its size);
                                   the baselines table points at the last accepted one per app (§6.7)
@@ -389,6 +389,13 @@ with other contents.* Xcode would take such a file for unchanged and pass a chec
    derived data is emptied first. Neither happens if every error is in a file that changed since
    the last build that can be believed: the second build would only repeat it. That is allowed
    once in a row. Failing tests are not a failing build, and are not repeated.
+
+7. xcodebuild's `TMPDIR` is `<verb>.work/tmp/<name>`, made empty for each job and removed after it.
+   The name stays while only Swift code changes: SwiftPM caches what a package's manifest evaluates
+   to by the environment, and Xcode its build plan too, so a new path costs both again. A manifest
+   may look at files that nothing else says it reads. So any other change in the source (a manifest,
+   any file that is not Swift, a file added or removed), a build that is not incremental and the
+   second build of 6 get a new name. `pre` still has `jobs/<id>/tmp`.
 
 The job's event log says for each build how many files changed, or why it was not incremental.
 `incremental: false` in server.yml, or for one app, brings back a source per job. TestFlight archives
@@ -1551,7 +1558,8 @@ boot). Requirements if it goes ahead:
 
 **Step 6: incremental builds (built, December 2026; §5.6).** The spike (Xcode 27.0, 493 Swift files)
 found that a fixed real path and unchanged times for unchanged files are both needed, and enough:
-`secrets.xcconfig`, `TMPDIR` and the XcodeGen output may change from job to job. It ruled out:
+`secrets.xcconfig`, `TMPDIR` and the XcodeGen output may change from job to job without anything being
+compiled again (a new `TMPDIR` costs other time: §5.6 item 7). It ruled out:
 
 - *Xcode's compilation caching:* 40 s for the same tree and 107 s after one edit, against 10 and 20,
   with gigabytes of cache; and the prefix mapping it needs breaks `#filePath`.
