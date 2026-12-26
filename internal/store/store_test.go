@@ -1,7 +1,6 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"path/filepath"
@@ -175,14 +174,14 @@ func TestOutboxLifecycle(t *testing.T) {
 		return []NewDelivery{{Event: api.NotifyFailed, TargetKind: "t3", TargetAddress: "t", Payload: api.Notification{ID: j.ID}}}
 	}})
 	now := time.Now()
-	rows, _ := s.OutboxDue(ctx, "t3", "t", now.Add(time.Second), 10)
+	rows, _ := s.OutboxDue(ctx, "t", now.Add(time.Second), 10)
 	if err := s.OutboxRetry(ctx, rows[0].ID, 1, now.Add(time.Minute), "refused"); err != nil {
 		t.Fatal(err)
 	}
-	if due, _ := s.OutboxDue(ctx, "t3", "t", now.Add(time.Second), 10); len(due) != 0 {
+	if due, _ := s.OutboxDue(ctx, "t", now.Add(time.Second), 10); len(due) != 0 {
 		t.Fatal("retry not deferred")
 	}
-	if due, _ := s.OutboxDue(ctx, "t3", "t", now.Add(2*time.Minute), 10); len(due) != 1 || due[0].LastError != "refused" {
+	if due, _ := s.OutboxDue(ctx, "t", now.Add(2*time.Minute), 10); len(due) != 1 || due[0].LastError != "refused" {
 		t.Fatal("retry not due later")
 	}
 	_ = s.OutboxExhausted(ctx, rows[0].ID, "gave up")
@@ -192,46 +191,43 @@ func TestOutboxLifecycle(t *testing.T) {
 	}
 }
 
-func TestOutboxByTarget(t *testing.T) {
+func TestOutboxByHost(t *testing.T) {
 	s, ctx := open(t), context.Background()
 	now := time.Now()
 	s.SetClock(func() time.Time { return now })
 	j, _, _ := s.CreateJob(ctx, newJob("driver", "abc", ""))
-	add := func(address string) {
-		if err := s.Enqueue(ctx, j.ID, NewDelivery{Event: api.NotifyFailed, TargetKind: "webhook", TargetAddress: address}); err != nil {
-			t.Fatal(err)
+	hosts := map[string][]string{
+		"http://a":                  {"http://a", "http://a/", "http://a/x/y"},
+		"https://a":                 {"https://a/x"},
+		"https://hook.ts.net:8443":  {"https://hook.ts.net:8443/j/1", "https://hook.ts.net:8443/j/2?k=/v"},
+		"http://[fd7a:115c::1]:900": {"http://[fd7a:115c::1]:900/h"},
+	}
+	for _, urls := range hosts {
+		for _, u := range urls {
+			if err := s.Enqueue(ctx, j.ID, NewDelivery{Event: api.NotifyFailed, TargetKind: "webhook", TargetAddress: u}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	for range 60 {
-		add("dead")
+	got, err := s.OutboxDueHosts(ctx, now)
+	if err != nil || len(got) != len(hosts) {
+		t.Fatalf("hosts %q, %v", got, err)
 	}
-	add("ok")
-	dead, _ := s.OutboxDue(ctx, "webhook", "dead", now, 50)
-	if len(dead) != 50 || !slices.IsSortedFunc(dead, func(a, b OutboxRow) int { return cmp.Compare(a.ID, b.ID) }) {
-		t.Fatalf("%d rows, want the oldest 50 in order", len(dead))
-	}
-	if ok, _ := s.OutboxDue(ctx, "webhook", "ok", now, 50); len(ok) != 1 || ok[0].TargetAddress != "ok" {
-		t.Fatalf("rows for ok: %+v", ok)
-	}
-	_ = s.OutboxRetry(ctx, dead[0].ID, 3, now.Add(time.Minute), "timeout")
-	got, err := s.OutboxPending(ctx)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("pending %+v, %v", got, err)
-	}
-	for _, p := range got {
-		if want := map[string]int{"dead": 3, "ok": 0}[p.Address]; p.Attempts != want || p.NextAt.UnixMilli() != now.UnixMilli() {
-			t.Errorf("pending %+v, want %d attempts, due now", p, want)
+	for host, urls := range hosts {
+		rows, _ := s.OutboxDue(ctx, host, now, 10)
+		var addrs []string
+		for _, r := range rows {
+			addrs = append(addrs, r.TargetAddress)
+		}
+		if !slices.Contains(got, host) || !slices.Equal(addrs, urls) {
+			t.Errorf("%s: %q, want %q in order", host, addrs, urls)
+		}
+		for _, r := range rows {
+			_ = s.OutboxRetry(ctx, r.ID, 1, now.Add(time.Minute), "timeout")
 		}
 	}
-	for _, r := range dead {
-		_ = s.OutboxDelivered(ctx, r.ID)
-	}
-	rest, _ := s.OutboxDue(ctx, "webhook", "dead", now, 50)
-	for _, r := range rest {
-		_ = s.OutboxExhausted(ctx, r.ID, "gave up")
-	}
-	if got, _ := s.OutboxPending(ctx); len(got) != 1 || got[0].Address != "ok" {
-		t.Errorf("pending after the rest finished: %+v", got)
+	if got, _ := s.OutboxDueHosts(ctx, now); len(got) != 0 {
+		t.Errorf("hosts %q with nothing due", got)
 	}
 }
 

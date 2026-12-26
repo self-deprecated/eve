@@ -98,59 +98,70 @@ func start(d *Deliverer) (stop func()) {
 	return func() { cancel(); <-done }
 }
 
-func TestDeadTargetsDoNotDelayOthers(t *testing.T) {
+func TestDeadHostsDoNotDelayOthers(t *testing.T) {
 	for _, tc := range []struct {
-		name                    string
-		targets, rows, attempts int
-		prefix                  string
-		within                  time.Duration
+		name        string
+		hosts, rows int
+		prefix      string
+		within      time.Duration
 	}{
-		{"five deliveries ahead", 1, 5, 0, "dead", 0},
-		{"more than a batch ahead", 1, 120, 0, "dead", 0},
-		{"more dead targets than senders", 3 * maxSenders, 3, 1, "dead", 0},
-		// Nothing tells these from healthy ones until they time out, one round of senders at a time.
-		{"more untried dead targets than senders", 3 * maxSenders, 3, 0, "dead", 3 * WebhookTimeout},
-		{"refusing target", 1, 120, 0, "bad", 0},
+		{"five deliveries ahead", 1, 5, "dead", 0},
+		{"more than a batch ahead", 1, 120, "dead", 0},
+		{"many dead hosts", maxAttempts - 1, 5, "dead", 0},
+		// Each waiting host gets its turn after one attempt, not after a dead host's whole backlog.
+		{"more dead hosts than attempts at once", 3 * maxAttempts, 10, "dead", 4 * WebhookTimeout},
+		{"refusing host", 1, 120, "bad", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d, ob, h := sendersRig(t)
 				for range tc.rows {
-					for i := range tc.targets {
-						addTo(ob, fmt.Sprintf("%s%d", tc.prefix, i), tc.attempts)
+					for i := range tc.hosts {
+						addTo(ob, fmt.Sprintf("%s%d", tc.prefix, i), 0)
 					}
 				}
 				time.Sleep(time.Millisecond)
 				addTo(ob, "ok", 0)
 				began := time.Now()
 				stop := start(d)
-				time.Sleep(time.Minute)
-				if got := h.firstAfter("ok", began); got > tc.within {
-					t.Errorf("healthy target reached after %v, want within %v", got, tc.within)
-				}
-				// Rows added later must not wait either, now that the dead targets are known.
+				time.Sleep(time.Minute + time.Second)
+				// A row added while the dead hosts are being tried must not wait either.
 				addTo(ob, "ok2", 0)
-				began = time.Now()
+				began2 := time.Now()
 				d.Kick()
 				time.Sleep(time.Minute)
-				if got := h.firstAfter("ok2", began); got > 0 {
-					t.Errorf("later healthy target reached after %v", got)
-				}
 				stop()
-				if h.peak > maxSenders {
-					t.Errorf("%d senders at once, want at most %d", h.peak, maxSenders)
+				if got := h.firstAfter("ok", began); got > tc.within {
+					t.Errorf("healthy host reached after %v, want within %v", got, tc.within)
 				}
-				if tc.attempts > 0 && h.peak > maxFailing+1 {
-					t.Errorf("%d senders at once, want %d for dead targets and one more", h.peak, maxFailing)
+				if got := h.firstAfter("ok2", began2); got > tc.within {
+					t.Errorf("later healthy host reached after %v, want within %v", got, tc.within)
 				}
-				for i := range tc.targets {
-					if host := fmt.Sprintf("%s%d", tc.prefix, i); len(h.ids(host)) == 0 {
-						t.Errorf("%s was never tried", host)
-					}
+				if h.peak > maxAttempts {
+					t.Errorf("%d attempts at once, want at most %d", h.peak, maxAttempts)
 				}
 			})
 		})
 	}
+}
+
+// Rows added to a host while its sender is finishing are sent then, not at the next poll.
+func TestRowAddedWhileHostIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, ob, h := sendersRig(t)
+		d.Interval = time.Hour
+		h.delay = 2 * time.Second
+		addTo(ob, "ok", 0)
+		stop := start(d)
+		time.Sleep(time.Second)
+		addTo(ob, "ok", 0)
+		d.Kick()
+		time.Sleep(4 * time.Second)
+		stop()
+		if got := h.ids("ok"); !slices.Equal(got, []string{"1", "2"}) {
+			t.Errorf("sent %v, want 1 and 2", got)
+		}
+	})
 }
 
 // Kicks and polls during a slow delivery must not send its row again.
@@ -172,13 +183,13 @@ func TestSlowDeliveryIsSentOnce(t *testing.T) {
 	})
 }
 
-func TestOrderWithinTargets(t *testing.T) {
+func TestOrderWithinHosts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d, ob, h := sendersRig(t)
 		h.delay = 30 * time.Millisecond
 		want := map[string][]string{}
 		for i := range 600 {
-			host := fmt.Sprintf("ok%d", i%(maxSenders+4))
+			host := fmt.Sprintf("ok%d", i%12)
 			want[host] = append(want[host], fmt.Sprint(addTo(ob, host, 0).ID))
 		}
 		if err := d.DeliverOnce(t.Context()); err != nil {
@@ -189,13 +200,13 @@ func TestOrderWithinTargets(t *testing.T) {
 				t.Errorf("%s got %v, want %v", host, got, ids)
 			}
 		}
-		if h.peak != maxSenders {
-			t.Errorf("%d senders at once, want %d", h.peak, maxSenders)
+		if h.peak != 12 {
+			t.Errorf("%d attempts at once, want one per host", h.peak)
 		}
 	})
 }
 
-// A dead target's early rows are due again before its last one timed out; DeliverOnce must still
+// A dead host's early rows are due again before its last one timed out; DeliverOnce must still
 // try each once and return.
 func TestDeliverOnceTriesEachRowOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -216,7 +227,7 @@ func TestShutdownLeavesRowsDue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // which also fails if a goroutine is left
 		d, ob, _ := sendersRig(t)
 		var rows []*fakeRow
-		for i := range 2 * maxSenders {
+		for i := range 2 * maxAttempts {
 			rows = append(rows, addTo(ob, fmt.Sprintf("dead%d", i), 0))
 		}
 		stop := start(d)

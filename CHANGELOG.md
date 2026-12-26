@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-### Webhooks: a dead target no longer delays the others
-- Notifications go to up to 8 targets at once, still one at a time and oldest first within a
-  target. Before, each delivery to a target that accepted but never answered held up every other
-  target for 10 s. Targets whose last attempt failed share 4 of the 8 senders. Retries, backoff
-  and the 24 h limit are unchanged.
+### Webhooks: a dead host no longer delays the others
+- Notifications go to different hosts side by side, still one at a time and oldest first for one
+  host. Before, each delivery to a host that accepted but never answered held up every other one
+  for 10 s. Retries, backoff and the 24 h limit are unchanged.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

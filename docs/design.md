@@ -715,9 +715,9 @@ cheap tool call. No harness-specific login, thread ids or callbacks.
 
 - `--notify-url <url>` (must match `notify.allowHosts`) POSTs the result document from the
   durable outbox, with `X-Eve-Delivery` for dedup and `X-Eve-Signature` (HMAC-SHA256) when a
-  secret applies; retried with backoff for 24 h. Up to 8 targets are sent to at once, one
-  delivery at a time and oldest first within a target; targets whose last attempt failed get at
-  most 4 of those senders, so dead ones cannot hold up the rest.
+  secret applies; retried with backoff for 24 h. Different hosts are sent to side by side
+  (at most 32 attempts at once), so a dead one does not hold up the rest; one host gets its
+  deliveries one at a time, oldest first.
 - `notify.human.url` (e.g. a GrokBot webhook) gets one-line messages for `needs_human`,
   `waiting_for_device` and exhausted deliveries. Size confirmations never go there.
 
