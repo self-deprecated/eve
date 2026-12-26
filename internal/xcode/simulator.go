@@ -25,6 +25,7 @@ type SimSpec struct {
 	Scheme       string
 	DerivedData  string
 	XCConfig     string
+	Job          string // see jobSetting
 	SimulatorID  string // test runs only
 	ResultBundle string // test runs only
 	// Test selection (test runs only): a test plan, and test identifiers to run only or skip.
@@ -72,7 +73,18 @@ func (s SimSpec) common() []string {
 	if s.XCConfig != "" {
 		args = append(args, "-xcconfig", s.XCConfig)
 	}
-	return append(args, AdHocSigning...)
+	args = append(args, AdHocSigning...)
+	return append(args, jobSetting(s.Job)...)
+}
+
+// jobSetting names the job in a build setting, which script phases see in their environment. A
+// script whose environment changed runs again. Without it, one that declares outputs but not every
+// file it reads would be skipped, and leave the last job's output, when builds share a source path.
+func jobSetting(job string) []string {
+	if job == "" {
+		return nil
+	}
+	return []string{"EVE_JOB=" + job}
 }
 
 // AdHocSigning signs Simulator builds locally, overriding the project's team and profiles.

@@ -187,6 +187,9 @@ one until it expires, §20); isolating one app's builds from another's credentia
   sources/<sha256>.tar.zst        content-addressed uploads, pruned after 7 days
   latest-build-<ASC app id>.json  what the last complete build-number lookup covered (§6.3); safe to delete
   derived/<app>/<verb>/           persistent DerivedData per app and verb
+  derived/<app>/<verb>/           persistent DerivedData per app and verb (and slot, §5.6)
+  derived/<app>/<verb>.work/      check, device: the source tree it was last built from (src/), and
+                                  what eve knows about the pair (state.json)
   jobs/<id>/                      workspace (src/), logs/, artifacts/, secrets.xcconfig (0600),
                                   bundle-manifest.json.zst (every file in the .app with its size);
                                   the baselines table points at the last accepted one per app (§6.7)
@@ -199,7 +202,8 @@ stopping between files at shutdown; unfinished jobs are never touched): a day af
 a job ends, its directory keeps only `logs/`, `artifacts/` and its bundle manifest (the workspace,
 unpacked upload, archive and build products go); after 30 days the directory goes too, except a
 baseline job's manifest. Uploads no unfinished job needs go after 7 days without use (a client's
-"already uploaded?" check counts as use). `derived/` is one cache per app and verb and is kept.
+"already uploaded?" check counts as use). `derived/` is one cache per app, verb and slot and is kept,
+except that a source tree beside it goes after 7 days without a job.
 Job rows stay in the database. Measured before retention existed: 5.3 GB after ~30 jobs.
 
 ## 5. Jobs
@@ -317,8 +321,8 @@ queued and `eve run` has the lock, the worker tries for it every 200 ms.
 What jobs running at once must not share:
 
 - *Derived data.* Each slot has its own: `derived/<app>/<verb>` for the first,
-  `derived/<app>/<verb>-<n>` for the others, so each slot's next build of an app is still
-  incremental.
+  `derived/<app>/<verb>-<n>` for the others. Keeping it is not enough for an incremental build:
+  see below.
 - *Simulators.* A check takes a warm device (§6.5) that no unfinished job has; if every warm
   device for its type and runtime is in use, it makes another, so the pool grows to as many
   checks as run at once. Exec scripts make their own devices, by UDID, and use their own ports.
@@ -336,6 +340,42 @@ What jobs running at once must not share:
   checkout's job in between would break it. A `device` job starts no session, so after one the hold
   is at most a minute: enough to see the result and submit an exec for the app just installed. It
   never shortens a hold the checkout already has. The hold lives in memory; a restart drops it.
+
+**Incremental builds** (`check` and `device`). Xcode recompiles a file when its path, size or
+modification time differs from the last build's. Until December 2026 every job built from a new
+path with new times, so every build compiled everything. Now each derived data directory has one
+source directory beside it, `<verb>.work/src`, a real one: a symlink to a directory per job does
+not help. The rule that keeps this from ever building old code: *a path never has the same time
+with other contents.* Xcode would take such a file for unchanged and pass a check of the old code.
+
+1. Each job gets a new tree there; the last one is moved aside, only to compare with. Nothing is
+   synced in place, so a deleted file, or one no longer generated, cannot survive.
+2. After XcodeGen and `pre`, just before xcodebuild, a regular file gets the last tree's time if
+   path, mode and every byte are the same. All others, and all directories, get a time newer than
+   any the derived data has seen, also after the clock was set back. The client's times are never
+   used, and symlinks are never followed. A file with other hard links is copied first.
+3. No old times are used, so everything compiles again, when the last job there was cancelled or
+   killed during its build, something else has written the build database, or any symlink changed.
+   A job that ends before it builds puts the last tree back.
+4. The derived data is emptied (all but the Swift packages' checkouts) when Xcode, the app's
+   settings in server.yml or a secret changed, the Mac restarted, the clock went back, a symlink
+   leads out of the source, or eve's record of the pair is missing; and once a day or every 50
+   builds, as insurance.
+5. Script phases see the job's id as `EVE_JOB`, so they all run in every build, as they did when
+   each job had its own path. A script with declared outputs that reads a file it does not
+   declare would otherwise be skipped.
+6. An incremental build that fails is built once more, and the result has an `incremental` note
+   saying so. If all its errors are in source files, every source file is compiled again, as every
+   job did before, so a failure takes little longer than it used to (from clean derived data it
+   would take nearly twice as long). After any other failure (a linker error, a missing file) the
+   derived data is emptied first. Neither happens if every error is in a file that changed since
+   the last build that can be believed: the second build would only repeat it. That is allowed
+   once in a row. Failing tests are not a failing build, and are not repeated.
+
+The job's event log says for each build how many files changed, or why it was not incremental.
+`incremental: false` in server.yml, or for one app, brings back a source per job. TestFlight archives
+keep `jobs/<id>/src` and always compile everything: a release is worth the wait. `exec` keeps it
+too, having no derived data of eve's.
 
 There is no lock to take or release: a job says what it needs, and the queue is the wait. An
 agent that dies mid-session costs other checkouts at most the hold.
@@ -395,7 +435,8 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
   re-checks the excluded secret patterns.
 - An upload is unpacked once, into `jobs/<id>/src.tmp`, then renamed to `src`, the workspace. A
   crash therefore never leaves a partial `src`: a resumed job (§5.5) reuses `src` if it exists, and
-  otherwise clears `src.tmp` and starts again.
+  otherwise clears `src.tmp` and starts again. `check` and `device` use the source directory beside
+  their derived data instead (§5.6), and a resumed job makes its tree again.
 - `--path DIR` builds a clone of an existing checkout (APFS copy-on-write, else a copy; also by way
   of `src.tmp`), accepted only from the owner token on Quartz.
 
@@ -728,6 +769,7 @@ sizeGuard:                    # defaults; any app may override under apps.<app>.
   bundle: {growth: 15%, growthMin: 5MB, files: 20%, filesMin: 200, newFile: 5MB, ceiling: 300MB,
            allowPatterns: []}  # e.g. ["*.md"] for an app that ships help pages
   confirmTimeout: 24h
+incremental: true             # the default: check and device builds reuse the last ones (§5.6); also per app
 device:
   default: 00008150-…
   bridge: {phone: iphone183, interface: en0, maxDuration: 12h}   # all optional (§6.4.1)
@@ -899,6 +941,7 @@ internal/store/              SQLite (modernc.org/sqlite), migrations, transactio
 internal/queue/              worker, lock, watcher, restart recovery, process groups
 internal/source/             upload store, safe extraction, ignore rules, APFS clone
 internal/pipeline/           testflight, device, check, exec; phases
+internal/incremental/        source trees beside derived data; which files' times a build may keep
 internal/xcode/              xcodebuild, simctl, devicectl (discovery, lock state, install, launch),
                              child env, xcodegen, xcconfig secrets, archive inspection
 internal/asc/                JWT (ES256, stdlib), builds, buildUploads, betaDetail, groups, testers
@@ -1311,6 +1354,10 @@ once every config has the key, and otherwise names it in the error.
 
 **Status:** steps 1 and 2 are built (test groups; workspaces, supersede and joining), and so is
 step 5's exact reuse (2026-12-26). Steps 3, 4 and 6 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
+## 21. Build and test scheduling (2026-11-28; steps 1, 2 and 6 built, the rest proposed)
+
+**Status:** steps 1, 2 and 6 are built (test groups; workspaces, supersede and joining; incremental
+builds). Steps 3–5 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
 the user's decisions (§21.6). It changes §5.4 (idempotency), §5.6 (one job at a time, later) and
 §6.5 (`check`).
 
@@ -1330,10 +1377,12 @@ submit of the same app does not make an older one redundant.
   could not select tests (before step 1): `TestArgs` had no `-testPlan`, `-only-testing` or
   `-skip-testing`, and `eve.yml` had only `check.test: true/false`. (Making keysoutloud's UI tests faster is tracked in
   that app.)
-- **Every build is a full rebuild.** `derived/<app>/<verb>/` is kept, but each job's source is
+- **Every build is a full rebuild** (until step 6). `derived/<app>/<verb>/` is kept, but each job's source is
   unpacked at `jobs/<id>/src`, a new path, so all Swift files recompile (830 for keysoutloud,
   1,919 for Driver, Swift packages included). The extractor gives files the current time
-  (`source/extract.go`), so unpacking over an existing tree would mark every file changed.
+  (`source/extract.go`), so unpacking over an existing tree would mark every file changed. Measured
+  since, on a 493-file app (GitHub's `xcode-27` runner): 182 s that way, 9.8 s with the path and the
+  unchanged files' times kept, 19.7 s with one file edited.
 - **The live-job dedupe never runs.** `eve submit` always sends an idempotency key
   (`cli/submit.go`), and the `(app, verb, source_sha)` match in `store.CreateJob` only runs when
   there is none. Two agents submitting the same tree both build.
@@ -1403,7 +1452,10 @@ largest single cut to both the queue and the run.
   its own `-derivedDataPath` and the app's secret values loaded for log redaction. Simulator
   lifecycle, results and failure classes are today's §6.5.
 - `jobs/<id>/src` is kept until the test phase ends, because `#filePath` fixtures, snapshot
-  reference images and `$(SRCROOT)` in scheme environment variables point into it. Products are
+  reference images and `$(SRCROOT)` in scheme environment variables point into it. Since step 6 a
+  check's source is `derived/<app>/check.work/src`, which the slot's next job replaces: a job parked
+  in `built` must either hold that directory (`incremental.Tree`, whose lock outlives the slot) or
+  move its tree out, at the cost of a full rebuild for the next job. Products are
   deleted when the job ends, not after 24 h.
 - Products are stamped with the Xcode build; a test phase after an Xcode switch fails with a
   clear class rather than a confusing load error. Scheme Test pre/post-actions do not run with
@@ -1467,15 +1519,18 @@ boot). Requirements if it goes ahead:
 - *Recent runs from other workspaces: cut* (§21.6, decision 2). Only an exact fingerprint
   match is ever reused.
 
-**Step 6: incremental builds (last, after a spike).** First prove that a second build of an
-unchanged tree at a fixed path compiles nothing, with `secrets.xcconfig` and `TMPDIR` moved to
-stable paths and XcodeGen output rewritten only on change. Try Xcode's compilation caching first
-(verify the setting names on Xcode 27). If slots are still needed: start with one per app; extract
-into an empty staging directory, then sync into the slot by content hash with `Lstat` (no
-following symlinks), deleting everything not in the manifest including generated output, which
-`pre` and XcodeGen recreate; share `-clonedSourcePackagesDirPath`; never rewrite a slot while a job
-built from it is waiting for or running its test phase; on a build failure, wipe the slot's
-DerivedData and rebuild once before reporting.
+**Step 6: incremental builds (built, December 2026; §5.6).** The spike (Xcode 27.0, 493 Swift files)
+found that a fixed real path and unchanged times for unchanged files are both needed, and enough:
+`secrets.xcconfig`, `TMPDIR` and the XcodeGen output may change from job to job. It ruled out:
+
+- *Xcode's compilation caching:* 40 s for the same tree and 107 s after one edit, against 10 and 20,
+  with gigabytes of cache; and the prefix mapping it needs breaks `#filePath`.
+- *Syncing the new source into the old tree:* no faster than a new tree with the old times, and a
+  crash or a leftover generated file could pass for source.
+- *Trusting the times the source came with:* other contents with the same size and time gave a
+  passing build of the old code.
+
+It makes builds faster, not tests: a check that is mostly UI tests gains little.
 
 ### 21.4 Before building
 
@@ -1488,6 +1543,8 @@ DerivedData and rebuild once before reporting.
 
 Steps 1 and 2 and step 5's exact reuse are done. Next: step 3 behind the spike. Steps 4 and 6 only
 if the numbers after steps 1–3 still call for them.
+Steps 1, 2 and 6 are done. Next: step 3 behind the spike. Steps 4 and 5 only if the numbers after
+steps 1–3 still call for them.
 
 ### 21.6 Decisions (user, 2026-11-28)
 

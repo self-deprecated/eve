@@ -24,6 +24,7 @@ type DeviceSpec struct {
 	Configuration string // Debug unless eve.yml or --release says otherwise
 	DerivedData   string
 	XCConfig      string
+	Job           string // see jobSetting
 	Auth          *APIKey
 }
 
@@ -40,7 +41,8 @@ func DeviceBuildArgs(s DeviceSpec) []string {
 		args = append(args, "-xcconfig", s.XCConfig)
 	}
 	args = append(args, "-allowProvisioningUpdates")
-	return append(args, s.Auth.args()...)
+	args = append(args, s.Auth.args()...)
+	return append(args, jobSetting(s.Job)...)
 }
 
 // DeviceBuild runs a device build.
