@@ -13,6 +13,7 @@ import (
 
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
+	"github.com/self-deprecated/eve/internal/incremental"
 	"github.com/self-deprecated/eve/internal/queue"
 	"github.com/self-deprecated/eve/internal/run"
 	"github.com/self-deprecated/eve/internal/store"
@@ -45,10 +46,11 @@ const (
 // deviceSim answers like xcodebuild and devicectl. install and launch are successive answers; the
 // last one repeats.
 type deviceSim struct {
-	mu      sync.Mutex
-	install []string
-	launch  []string
-	order   []string
+	onInstall func()
+	mu        sync.Mutex
+	install   []string
+	launch    []string
+	order     []string
 	// bundleID is what the built app's Info.plist declares; empty, plutil finds nothing.
 	bundleID string
 }
@@ -86,6 +88,9 @@ func (s *deviceSim) handle(c run.Cmd) (string, int, error) {
 			return devicesJSON, 0, nil
 		case "device install":
 			s.order = append(s.order, "install")
+			if s.onInstall != nil {
+				s.onInstall()
+			}
 			if v := next(&s.install); v != ok {
 				return v, 1, nil
 			}
@@ -320,5 +325,22 @@ func TestPhoneIdentifiersAreRedactedFromInstallLogs(t *testing.T) {
 		if !slices.Contains(h.secrets, id) {
 			t.Errorf("%s is not redacted from the install and launch logs", id)
 		}
+	}
+}
+
+func TestDeviceGivesTheSourceUpBeforeItNeedsThePhone(t *testing.T) {
+	sim := &deviceSim{install: []string{ok}, launch: []string{ok}}
+	h := newDeviceHarness(t, sim)
+	free := false
+	sim.onInstall = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tree, err := incremental.Open(ctx, filepath.Join(h.q.DataDir, "derived", "driver", "device"))
+		if free = err == nil; free {
+			tree.Close()
+		}
+	}
+	if got := h.run(t, api.JobOptions{}); got.State != api.StateSucceeded || !free {
+		t.Fatalf("%s, source free while installing: %v", got.State, free)
 	}
 }
