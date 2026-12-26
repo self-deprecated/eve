@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Quicker recovery after a crash
+- A server that died with several jobs running stops their leftover processes side by side at the
+  next start. Jobs resume after at most 20 s, not 20 s per leftover that ignores the interrupt.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for
