@@ -1,0 +1,88 @@
+package main
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
+)
+
+func main() {
+	res := strings.Repeat(`{"id":"j_x","excerpt":"error: something"}`, 40)
+	type k struct{ drv, sync string }
+	dbs := map[k]*sql.DB{}
+	keys := []k{{"sqlite", "NORMAL"}, {"sqlite3", "NORMAL"}, {"sqlite", "FULL"}, {"sqlite", "OFF"}}
+	for _, x := range keys {
+		d, _ := os.MkdirTemp("", "sqlb")
+		defer os.RemoveAll(d)
+		p := "file:" + filepath.Join(d, "a.db")
+		if x.drv == "sqlite" {
+			p += "?_pragma=journal_mode(WAL)&_pragma=synchronous(" + x.sync + ")"
+		} else {
+			p += "?_journal_mode=WAL&_synchronous=" + x.sync
+		}
+		db, err := sql.Open(x.drv, p)
+		if err != nil {
+			panic(err)
+		}
+		db.SetMaxOpenConns(1)
+		must := func(q string, a ...any) {
+			if _, err := db.Exec(q, a...); err != nil {
+				panic(err)
+			}
+		}
+		must(`CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT,result TEXT,created_at INTEGER)`)
+		must(`CREATE INDEX js ON jobs(state,created_at)`)
+		must(`CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT,message TEXT)`)
+		tx, _ := db.Begin()
+		for i := range 5000 {
+			_, _ = tx.Exec(`INSERT INTO jobs VALUES(?,?,?,?)`, fmt.Sprint("j", i), "succeeded", res, i)
+		}
+		_ = tx.Commit()
+		dbs[x] = db
+	}
+	ops := map[string]func(*sql.DB, int){
+		"transition (read, update, event, commit)": func(db *sql.DB, i int) {
+			tx, _ := db.Begin()
+			var a, b string
+			_ = tx.QueryRow(`SELECT state,result FROM jobs WHERE id=?`, fmt.Sprint("j", i)).Scan(&a, &b)
+			_, _ = tx.Exec(`UPDATE jobs SET state=?,result=? WHERE id=?`, "failed", b, fmt.Sprint("j", i))
+			_, _ = tx.Exec(`INSERT INTO events(job_id,message) VALUES(?,?)`, "j", "m")
+			_ = tx.Commit()
+		},
+		"get one job": func(db *sql.DB, i int) {
+			var a, b string
+			_ = db.QueryRow(`SELECT state,result FROM jobs WHERE id=?`, fmt.Sprint("j", i)).Scan(&a, &b)
+		},
+		"list 50 jobs": func(db *sql.DB, i int) {
+			r, _ := db.Query(`SELECT state,result FROM jobs WHERE state='succeeded' ORDER BY created_at DESC LIMIT 50`)
+			for r.Next() {
+				var a, b string
+				_ = r.Scan(&a, &b)
+			}
+			_ = r.Close()
+		},
+	}
+	for name, f := range ops {
+		t := map[k][]time.Duration{}
+		end := time.Now().Add(40 * time.Second)
+		for i := 0; i < 400 && time.Now().Before(end); i++ {
+			for _, x := range keys {
+				t0 := time.Now()
+				f(dbs[x], i)
+				t[x] = append(t[x], time.Since(t0))
+			}
+		}
+		for _, x := range keys {
+			d := t[x]
+			sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+			fmt.Printf("SQL %s | %s %s | median %v p95 %v n %d\n", name, map[string]string{"sqlite": "modernc", "sqlite3": "cgo"}[x.drv], x.sync, d[len(d)/2], d[len(d)*95/100], len(d))
+		}
+	}
+}

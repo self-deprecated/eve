@@ -1,0 +1,103 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/self-deprecated/eve/internal/redact"
+	"github.com/self-deprecated/eve/internal/run"
+	"github.com/self-deprecated/eve/internal/store"
+)
+
+func cpu() time.Duration {
+	var r syscall.Rusage
+	_ = syscall.Getrusage(0, &r)
+	return time.Duration(r.Utime.Nano() + r.Stime.Nano())
+}
+func med(d []time.Duration) (time.Duration, time.Duration, time.Duration) {
+	sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+	return d[len(d)/2], d[0], d[len(d)-1]
+}
+
+// A whole warm check with tools that take no time: what is left is eve itself.
+func TestHuntOwnTime(t *testing.T) {
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sim := &simctlSim{summary: `{"result":"Passed","totalTestCount":1,"passedTests":1}`}
+	q, st, f, j := newCheckHarness(t, lineageYML+"check: {test: true}\n", sim)
+	q.Exec(context.Background(), j)
+	var wall, cp []time.Duration
+	var calls int
+	for range 30 {
+		n := nextCheck(t, st, j)
+		b, c, t0 := len(f.Calls), cpu(), time.Now()
+		q.Exec(context.Background(), n)
+		wall, cp, calls = append(wall, time.Since(t0)), append(cp, cpu()-c), len(f.Calls)-b
+	}
+	m, lo, hi := med(wall)
+	cm, _, _ := med(cp)
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	t.Logf("OWN warm check: wall median %v (%v-%v), cpu %v, child commands %d; GCs so far %d, total pause %v, heap %d KB", m, lo, hi, cm, calls, ms.NumGC, time.Duration(ms.PauseTotalNs), ms.HeapInuse>>10)
+	for _, c := range f.Commands()[len(f.Calls)-calls:] {
+		t.Log("   ", c[:min(len(c), 90)])
+	}
+}
+
+// The real runner: cost of one child, of its output pipe, and of a grandchild that keeps the pipe open.
+func TestHuntRunner(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	j, _, _ := st.CreateJob(ctx, store.Job{App: "a", Verb: "check"})
+	for name, c := range map[string]run.Cmd{
+		"true": {Name: "/bin/sh", Args: []string{"-c", ":"}, Stdout: io.Discard},
+		"true+pgid write": {Name: "/bin/sh", Args: []string{"-c", ":"}, Stdout: io.Discard, OnStart: func(p int) {
+			_, _ = st.Update(ctx, j.ID, func(j *store.Job) { j.Pgid = p })
+		}},
+	} {
+		var d []time.Duration
+		for range 40 {
+			t0 := time.Now()
+			_, _ = run.Exec{}.Run(ctx, c)
+			d = append(d, time.Since(t0))
+		}
+		m, lo, hi := med(d)
+		t.Logf("RUN %s: median %v (%v-%v)", name, m, lo, hi)
+	}
+	for _, sc := range []string{"sleep 60 & exit 0", "sleep 60 >/dev/null 2>&1 & exit 0"} {
+		t0 := time.Now()
+		_, err := run.Exec{}.Run(ctx, run.Cmd{Name: "/bin/sh", Args: []string{"-c", sc}, Env: os.Environ(), Stdout: io.Discard})
+		t.Logf("RUN grandchild %q: %v err %v", sc, time.Since(t0).Round(time.Millisecond), err)
+	}
+}
+
+// Unbuffered output: a 20 MB log through the redacting log file, in line-sized and 32 KB writes.
+func TestHuntLog(t *testing.T) {
+	line := "    /Users/me/x/DerivedData/Build/Intermediates.noindex/Demo.build/Debug-iphonesimulator/Core.build/Objects-normal/arm64/Core" + strings.Repeat("y", 60) + ".o\n"
+	total := 20 << 20
+	for _, sz := range []int{len(line), 32 << 10} {
+		chunk := bytes.Repeat([]byte(line), sz/len(line)+1)[:sz]
+		f, _ := os.Create(filepath.Join(t.TempDir(), "l"))
+		w := redact.New(redact.Options{Home: "/Users/me", Secrets: []string{"supersecretvalue"}}).Writer(f)
+		c, t0 := cpu(), time.Now()
+		for n := 0; n < total; n += sz {
+			_, _ = w.Write(chunk)
+		}
+		_ = w.Close()
+		t.Logf("LOG 20 MB in %d-byte writes: wall %v cpu %v", sz, time.Since(t0), cpu()-c)
+		_ = f.Close()
+	}
+}
