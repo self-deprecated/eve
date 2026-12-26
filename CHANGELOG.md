@@ -37,6 +37,10 @@
 - The server answers an event stream at once instead of with its first event or heartbeat, and
   ends event streams when it stops: a restart with someone waiting no longer takes 10 s, during
   which new submits were refused. Other requests still get those 10 s to finish.
+### Webhooks: a dead host no longer delays the others
+- Notifications go to different hosts side by side, still one at a time and oldest first for one
+  host. Before, each delivery to a host that accepted but never answered held up every other one
+  for 10 s. Retries, backoff and the 24 h limit are unchanged.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
