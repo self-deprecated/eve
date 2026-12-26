@@ -60,6 +60,9 @@ type Server struct {
 	MaxUpload int64
 	// Bridge runs the travel bridge to the phone (eve bridge); nil when unavailable.
 	Bridge Bridge
+	// Stopping, when closed, ends event streams: they would otherwise hold up a graceful
+	// shutdown for all of its deadline. Their clients reconnect with Last-Event-ID.
+	Stopping <-chan struct{}
 }
 
 // Bridge is the travel bridge (internal/bridge.Manager).
@@ -322,6 +325,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	fl.Flush() // a client on a quiet job learns it is connected now, not at the first heartbeat
 
 	send := func(ev api.Event) bool {
 		b, _ := json.Marshal(ev)
@@ -353,6 +357,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.Stopping:
 			return
 		case _, open := <-live:
 			if !open {

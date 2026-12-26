@@ -59,9 +59,10 @@ func serveCmd(env *Env, load func() (*config.Server, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			httpSrv := &http.Server{Handler: sys.Server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			ctx, cancel := context.WithCancel(cmd.Context())
 			defer cancel()
+			sys.Server.Stopping = ctx.Done()
+			httpSrv := &http.Server{Handler: sys.Server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			errc := make(chan error, 3)
 			queueDone := make(chan struct{})
 			go func() { errc <- sys.Queue.Run(ctx); close(queueDone) }()
