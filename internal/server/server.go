@@ -25,6 +25,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/queue"
+	"github.com/self-deprecated/eve/internal/source"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
@@ -32,6 +33,7 @@ import (
 type Sources interface {
 	Has(sha string) bool
 	Put(sha string, r io.Reader) error
+	Rebuild(ctx context.Context, sha, base string, delta io.Reader, maxBytes int64) error
 }
 
 // Server holds the API's dependencies. Optional hooks may be nil.
@@ -88,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/version", s.version)
 	mux.HandleFunc("HEAD /v1/sources/{sha}", s.headSource)
 	mux.HandleFunc("PUT /v1/sources/{sha}", s.putSource)
+	mux.HandleFunc("POST /v1/sources/{sha}/delta", s.postDelta)
 	mux.HandleFunc("POST /v1/jobs", s.createJob)
 	mux.HandleFunc("GET /v1/jobs", gzipped(s.listJobs))
 	mux.HandleFunc("GET /v1/jobs/{id}", gzipped(s.getJob))
@@ -134,7 +137,7 @@ func tokenOf(r *http.Request) store.TokenInfo {
 }
 
 func (s *Server) version(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel})
+	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel, DeltaFormat: source.DeltaFormat()})
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -166,6 +169,48 @@ func (s *Server) putSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "bad_source", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"sha256": sha})
+}
+
+// postDelta stores the source sha by applying the delta in the body to the stored source ?base=.
+// Whatever the refusal, the client sends the whole archive instead.
+func (s *Server) postDelta(w http.ResponseWriter, r *http.Request) {
+	sha, base := r.PathValue("sha"), r.URL.Query().Get("base")
+	if !shaRe.MatchString(sha) || !shaRe.MatchString(base) {
+		writeErr(w, http.StatusBadRequest, "bad_digest", "digests must be 64 lowercase hex characters")
+		return
+	}
+	if s.Sources.Has(sha) {
+		writeJSON(w, http.StatusOK, map[string]string{"sha256": sha})
+		return
+	}
+	if !s.Sources.Has(base) {
+		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
+		return
+	}
+	// Too large to be a delta: refused before it is received.
+	if r.ContentLength > source.MaxDeltaBytes {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", fmt.Sprintf("a delta may have at most %d bytes", source.MaxDeltaBytes))
+		return
+	}
+	err := s.Sources.Rebuild(r.Context(), sha, base, http.MaxBytesReader(w, r.Body, s.MaxUpload), s.MaxUpload)
+	if err != nil {
+		s.Log.Warn("source delta refused", "token", tokenOf(r).Name, "sha", sha, "base", base, "err", err)
+	}
+	// 404 and 503 pass; on anything else the client gives deltas a rest. That answer never says
+	// why: the reason, or the digest that came out instead, could tell the caller about a base it
+	// has not seen.
+	switch {
+	case errors.Is(err, source.ErrBusy):
+		writeErr(w, http.StatusServiceUnavailable, "busy", "the server can't rebuild a source now; upload it whole")
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
+		return
+	case err != nil:
+		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", "the delta does not give that source; upload it whole")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"sha256": sha})

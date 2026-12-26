@@ -24,6 +24,51 @@ type PackInfo struct {
 	SHA256 string // of the compressed archive: the content address
 	Bytes  int64  // compressed size
 	Stats  api.SourceStats
+	// Entries are what the archive holds, in its order, hashed from the bytes that went into it.
+	Entries []Entry
+}
+
+// Entry is one file or symlink as an archive records it.
+type Entry struct {
+	Rel    string
+	Mode   int64 // 0644 or 0755; 0777 for a symlink
+	Size   int64
+	SHA256 [sha256.Size]byte // of a file's content
+	Link   string            // a symlink's target; empty for a file
+}
+
+// header is the only form an entry takes in an archive, so that the server can rebuild one byte
+// for byte (applyDelta).
+func (e Entry) header() *tar.Header {
+	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: e.Rel, Size: e.Size, Mode: e.Mode, ModTime: epoch, Format: tar.FormatPAX}
+	if e.Link != "" {
+		hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, e.Link
+	}
+	return hdr
+}
+
+// archiveWriter writes a zstd-compressed tar. Its settings, and the versions of the packages it
+// uses, decide every archive's digest; DeltaFormat reflects any change to them.
+type archiveWriter struct {
+	*tar.Writer
+	zw *zstd.Encoder
+}
+
+func newArchiveWriter(w io.Writer) (*archiveWriter, error) {
+	zw, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	return &archiveWriter{tar.NewWriter(zw), zw}, nil
+}
+
+// Close finishes the archive.
+func (a *archiveWriter) Close() error {
+	if err := a.Writer.Close(); err != nil {
+		_ = a.zw.Close()
+		return err
+	}
+	return a.zw.Close()
 }
 
 // epoch is the modification time of every archive entry, so identical trees pack identically.
@@ -40,77 +85,73 @@ func Pack(root string, files []File, w io.Writer) (PackInfo, error) {
 
 	h := sha256.New()
 	cw := &countWriter{w: io.MultiWriter(w, h)}
-	zw, err := zstd.NewWriter(cw, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+	aw, err := newArchiveWriter(cw)
 	if err != nil {
 		return PackInfo{}, err
 	}
-	tw := tar.NewWriter(zw)
 
 	packed := make([]File, 0, len(sorted))
+	entries := make([]Entry, 0, len(sorted))
 	for i, f := range sorted {
 		if i > 0 && sorted[i-1].Rel == f.Rel {
 			continue
 		}
-		pf, err := packOne(tw, root, f.Rel)
+		e, err := packOne(aw.Writer, root, f.Rel)
 		if err != nil {
-			_ = zw.Close()
+			_ = aw.zw.Close()
 			return PackInfo{}, err
 		}
-		packed = append(packed, pf)
+		packed = append(packed, File{Rel: e.Rel, Size: e.Size})
+		entries = append(entries, e)
 	}
-	if err := tw.Close(); err != nil {
-		_ = zw.Close()
+	if err := aw.Close(); err != nil {
 		return PackInfo{}, err
 	}
-	if err := zw.Close(); err != nil {
-		return PackInfo{}, err
-	}
-	return PackInfo{SHA256: hex.EncodeToString(h.Sum(nil)), Bytes: cw.n, Stats: Stats(packed)}, nil
+	return PackInfo{SHA256: hex.EncodeToString(h.Sum(nil)), Bytes: cw.n, Stats: Stats(packed), Entries: entries}, nil
 }
 
-func packOne(tw *tar.Writer, root, rel string) (File, error) {
+func packOne(tw *tar.Writer, root, rel string) (Entry, error) {
 	if !validRel(rel) {
-		return File{}, fmt.Errorf("pack: invalid path %q", rel)
+		return Entry{}, fmt.Errorf("pack: invalid path %q", rel)
 	}
 	f, ok, err := statFile(root, rel)
 	if err != nil {
-		return File{}, err
+		return Entry{}, err
 	}
 	if !ok {
-		return File{}, fmt.Errorf("pack: %s is no longer a regular file or symlink", rel)
-	}
-	hdr := &tar.Header{
-		Name:    rel,
-		ModTime: epoch,
-		Format:  tar.FormatPAX,
+		return Entry{}, fmt.Errorf("pack: %s is no longer a regular file or symlink", rel)
 	}
 	if f.Mode&fs.ModeSymlink != 0 {
 		if !linkInside(rel, f.Link) {
-			return File{}, fmt.Errorf("pack: symlink %s -> %s points outside the source tree", rel, f.Link)
+			return Entry{}, fmt.Errorf("pack: symlink %s -> %s points outside the source tree", rel, f.Link)
 		}
-		hdr.Typeflag = tar.TypeSymlink
-		hdr.Linkname = f.Link
-		hdr.Mode = 0o777
-		return f, tw.WriteHeader(hdr)
+		e := Entry{Rel: rel, Mode: 0o777, Link: f.Link}
+		return e, tw.WriteHeader(e.header())
 	}
-	hdr.Typeflag = tar.TypeReg
-	hdr.Size = f.Size
-	hdr.Mode = 0o644
+	e := Entry{Rel: rel, Mode: 0o644, Size: f.Size}
 	if f.Mode&0o111 != 0 {
-		hdr.Mode = 0o755
+		e.Mode = 0o755
 	}
-	src, err := os.Open(filepath.Join(root, filepath.FromSlash(rel)))
+	e.SHA256, err = packFile(tw, root, e)
+	return e, err
+}
+
+// packFile writes e's header and content, and returns the digest of the content it wrote.
+func packFile(tw *tar.Writer, root string, e Entry) (sum [sha256.Size]byte, err error) {
+	src, err := os.Open(filepath.Join(root, filepath.FromSlash(e.Rel)))
 	if err != nil {
-		return File{}, err
+		return sum, err
 	}
 	defer func() { _ = src.Close() }()
-	if err := tw.WriteHeader(hdr); err != nil {
-		return File{}, err
+	if err := tw.WriteHeader(e.header()); err != nil {
+		return sum, err
 	}
-	if _, err := io.CopyN(tw, src, f.Size); err != nil {
-		return File{}, fmt.Errorf("pack %s: %w (did it change while packing?)", rel, err)
+	h := sha256.New()
+	if _, err := io.CopyN(io.MultiWriter(tw, h), src, e.Size); err != nil {
+		return sum, fmt.Errorf("pack %s: %w (did it change while packing?)", e.Rel, err)
 	}
-	return f, nil
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 // validRel reports whether rel is a clean, relative, slash-separated path inside the root.

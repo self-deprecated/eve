@@ -136,6 +136,9 @@ type BridgeRequest struct {
 type VersionInfo struct {
 	Version string `json:"version"`
 	API     int    `json:"api"`
+	// DeltaFormat is source.DeltaFormat on a server that takes source deltas. A client sends them
+	// only when its own is the same, and whole archives otherwise: no APILevel is involved.
+	DeltaFormat string `json:"deltaFormat,omitempty"`
 }
 
 // Result is the document an agent reads when it is woken (docs/design.md §5.3). Keep it small:
