@@ -143,9 +143,8 @@ type workspace struct {
 	xcconfig   string
 }
 
-// prepare materializes the source, loads eve.yml, builds the child environment, writes secrets,
-// generates the project and runs pre (docs/design.md §6.1–§6.2).
-func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
+// open materializes the source, loads eve.yml, builds the child environment and writes secrets.
+func (d *Deps) open(jc *queue.JobCtx) (*workspace, error) {
 	j := jc.Job
 	app, ok := d.Config.AppFor(j.App)
 	if !ok {
@@ -210,6 +209,16 @@ func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
 		}
 	}
 
+	return ws, nil
+}
+
+// prepare opens the workspace, generates the project and runs pre (docs/design.md §6.1–§6.2).
+func (d *Deps) prepare(jc *queue.JobCtx) (*workspace, error) {
+	ws, err := d.open(jc)
+	if err != nil {
+		return nil, err
+	}
+	repo := ws.repo
 	if repo.Project.Xcodegen != "" {
 		bin, err := xcode.EnsureXcodegen(jc.Ctx, filepath.Join(d.Config.DataDir, "tools"), d.Config.Xcode.XcodegenVersion, d.Config.Xcode.XcodegenSHA256)
 		if err != nil {

@@ -55,6 +55,9 @@ type Queue struct {
 	// goes before other checkouts' (docs/design.md §5.6).
 	PhoneHold time.Duration
 
+	// phoneJobs is the checkout of each running job that uses the phone, now or after its build.
+	phoneJobs map[string]string
+
 	kick     chan struct{}
 	mu       sync.Mutex
 	running  map[string]*running // job id → cancel
@@ -68,22 +71,8 @@ type Queue struct {
 	jobs       sync.WaitGroup
 }
 
-// phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
-// ended, until a moment after.
-type phoneUse struct {
-	busy      bool
-	workspace string
-	until     time.Time
-}
-
-// UsesPhone reports whether j runs on the paired iPhone, which only one job at a time may do.
-func UsesPhone(j store.Job) bool {
-	return j.Verb == api.VerbDevice || j.Request.Options.Phone
-}
-
 type running struct {
 	cancel context.CancelFunc
-	phase  func() api.State
 
 	// mu orders Cancel against the end of a run: once settled, Cancel no longer relies on the
 	// runner and records the cancellation itself.
@@ -114,6 +103,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
 		OrphanGrace: 20 * time.Second, Slots: 1,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
+		phoneJobs: map[string]string{},
 	}
 }
 
@@ -179,13 +169,16 @@ func (q *Queue) fill(ctx context.Context) error {
 	if q.Maintain != nil {
 		q.Maintain(ctx)
 	}
-	queued, err := q.Store.Queued(ctx)
+	queued, turns, err := q.queued(ctx)
 	if err != nil {
 		return err
 	}
 	for _, j := range queued {
 		if q.free() == 0 {
 			break
+		}
+		if UsesPhone(j) && turns[j.Workspace] != j.ID {
+			continue // behind another phone job of its checkout
 		}
 		q.start(ctx, j)
 	}
@@ -228,37 +221,29 @@ func (q *Queue) busy() int {
 	return n - q.free()
 }
 
-// phoneFreeLocked reports whether a phone job from workspace may start; the caller holds q.mu.
-func (q *Queue) phoneFreeLocked(workspace string) bool {
-	p := q.phone
-	return !p.busy && (p.workspace == "" || p.workspace == workspace || !time.Now().Before(p.until))
-}
-
 // start runs j in a free slot on its own goroutine, unless it is already running, no slot is
-// free, or it needs the phone and the phone is someone else's. It reports whether j started.
+// free, or it needs the phone now and the phone is someone else's. It reports whether j started.
 func (q *Queue) start(ctx context.Context, j store.Job) bool {
-	phone := UsesPhone(j)
 	q.mu.Lock()
 	slots := q.slotsLocked()
 	slot := slices.Index(slots, "")
-	if slot < 0 || slices.Contains(slots, j.ID) || (phone && !q.phoneFreeLocked(j.Workspace)) {
+	if slot < 0 || slices.Contains(slots, j.ID) || (phoneNow(j) && !q.phoneFreeLocked(j.Workspace)) {
 		q.mu.Unlock()
 		return false
 	}
 	slots[slot] = j.ID
 	q.mu.Unlock()
 	// The list may be stale: the job may have run and ended since (only this goroutine starts
-	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled.
+	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled; and a job
+	// that finished building may have taken the phone.
 	cur, err := q.Store.Get(ctx, j.ID)
 	q.mu.Lock()
-	if err != nil || cur.State != api.StateQueued {
+	if err != nil || cur.State != api.StateQueued || (phoneNow(cur) && !q.phoneFreeLocked(cur.Workspace)) {
 		slots[slot] = ""
 		q.mu.Unlock()
 		return false
 	}
-	if phone {
-		q.phone = phoneUse{busy: true}
-	}
+	q.startPhoneLocked(cur)
 	q.mu.Unlock()
 	j = cur
 	q.jobs.Add(1)
@@ -267,21 +252,21 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		q.exec(ctx, j, slot)
 		q.mu.Lock()
 		q.slots[slot] = ""
-		if phone {
-			q.phone = phoneUse{}
-			if j.Workspace != "" && q.PhoneHold > 0 && ctx.Err() == nil {
-				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
-				time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
-			}
-		}
+		q.endPhoneLocked(j)
 		q.mu.Unlock()
 		q.Kick() // fill the slot straight away
 	}()
 	return true
 }
 
-// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0.
-func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
+// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0. The host lock
+// makes it the only job running, so the phone is its own.
+func (q *Queue) Exec(ctx context.Context, j store.Job) {
+	q.mu.Lock()
+	q.phone = phoneUse{job: j.ID}
+	q.mu.Unlock()
+	q.exec(ctx, j, 0)
+}
 
 func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 	p := q.Pipelines[j.Verb]
@@ -289,7 +274,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 	jc := q.newJobCtx(jctx, j)
 	jc.Slot = slot
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	q.running[j.ID] = &running{cancel: cancel}
 	q.mu.Unlock()
 	defer func() {
 		cancel()
@@ -335,6 +320,12 @@ func (q *Queue) settle(jc *JobCtx, err error) {
 		return
 	}
 	if cur.State.Terminal() || cur.State.Parked() || cur.State == api.StateWaitingForDevice {
+		return
+	}
+	if jc.requeued && cur.State == api.StateQueued { // for the phone; cancelled meanwhile, it ends here
+		if byUser {
+			_, _ = q.finish(context.Background(), cur.ID, api.StateCancelled, "cancelled", nil)
+		}
 		return
 	}
 	switch {
@@ -385,7 +376,7 @@ func (q *Queue) watch(ctx context.Context, j store.Job) {
 	defer cancel()
 	jc := q.newJobCtx(jctx, j)
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	q.running[j.ID] = &running{cancel: cancel}
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
@@ -475,7 +466,12 @@ func (q *Queue) Cancel(ctx context.Context, id string, force bool) (store.Job, e
 	if r := q.runner(id); r != nil {
 		r.mu.Lock()
 		if !r.settled {
-			if r.phase() == api.StateDelivering && !force {
+			// It may have moved on since; jc.Job is its goroutine's own, so ask the store.
+			if j, err = q.Store.Get(ctx, id); err != nil {
+				r.mu.Unlock()
+				return j, err
+			}
+			if j.State == api.StateDelivering && !force {
 				r.mu.Unlock()
 				return j, ErrNotCancellable
 			}

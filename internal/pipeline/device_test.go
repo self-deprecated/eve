@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -321,4 +322,57 @@ func TestPhoneIdentifiersAreRedactedFromInstallLogs(t *testing.T) {
 			t.Errorf("%s is not redacted from the install and launch logs", id)
 		}
 	}
+}
+
+// Two checkouts' device jobs, through the queue: both build at once, and the second installs its
+// kept build when the first's hold ends, without preparing or building again.
+func TestDeviceBuildsBeforeItWaitsForThePhone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sim := &deviceSim{install: []string{ok}, launch: []string{ok}}
+		h := newDeviceHarness(t, sim)
+		yml := "app: driver\nproject: {dir: ios, xcodeproj: Driver.xcodeproj, scheme: Driver}\npre: [make generated]\n"
+		_ = os.WriteFile(filepath.Join(h.repo, "eve.yml"), []byte(yml), 0o644)
+		h.q.Slots, h.q.PhoneHold = 2, 5*time.Minute
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { _ = h.q.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		start := time.Now()
+		var ids []string
+		for _, ws := range []string{"a", "b"} {
+			opts := api.JobOptions{Phone: ws == "a"} // a's is marked --phone, so the phone is held after it
+			j, _, err := h.st.CreateJob(ctx, store.Job{App: "driver", Verb: api.VerbDevice, Workspace: ws, Request: api.JobRequest{
+				App: "driver", Verb: api.VerbDevice, Source: api.JobSource{Path: h.repo}, Options: opts,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, j.ID)
+			time.Sleep(time.Millisecond)
+		}
+		h.q.Kick()
+		time.Sleep(4 * time.Minute)
+		sim.mu.Lock()
+		order := slices.Clone(sim.order)
+		sim.mu.Unlock()
+		slices.Sort(order)
+		if !slices.Equal(order, []string{"build", "build", "install", "launch"}) {
+			t.Fatalf("during the hold: %v, want both built and one installed", order)
+		}
+		time.Sleep(2 * time.Minute)
+		for _, id := range ids {
+			if j, _ := h.st.Get(ctx, id); j.State != api.StateSucceeded || j.FinishedAt.Sub(start) > 5*time.Minute+time.Second {
+				t.Fatalf("%s after %v", j.State, j.FinishedAt.Sub(start))
+			}
+		}
+		pre := 0
+		for _, c := range h.f.Calls {
+			if c.Name == "/bin/zsh" {
+				pre++
+			}
+		}
+		if len(sim.order) != 6 || pre != 2 {
+			t.Fatalf("%v, pre ran %d times: each job prepares and builds once", sim.order, pre)
+		}
+	})
 }

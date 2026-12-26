@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/api"
@@ -174,6 +175,10 @@ func TestPhoneIsOneJobAtATimeWhileOthersPass(t *testing.T) {
 }
 
 func TestPhoneStaysWithTheSameCheckoutForTheHold(t *testing.T) {
+	synctest.Test(t, testPhoneHold) // on a virtual clock: a slow machine can't outlast the hold
+}
+
+func testPhoneHold(t *testing.T) {
 	q, st, g := runQueue(t, 3, 300*time.Millisecond)
 	first := submitAs(t, q, st, "ws/carplay", true)
 	eventually(t, "the CarPlay job runs", func() bool { return g.isRunning(first.ID) })

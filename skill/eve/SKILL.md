@@ -85,6 +85,8 @@ restarts) does the job wait in `waiting_for_device`, retrying every 5 s for up t
 continues within seconds, and otherwise ends `needs_human` (exit 78). `connect_phone` means
 the build Mac can't reach the phone at all (its Wi-Fi is off, it's away, or asleep); `unlock_phone`
 means it's locked. Pass `human.detail` on to the user in one line; resubmit once it's sorted.
+A job that is `queued` again after its build ("waiting for the phone") needs nobody: another
+checkout has the phone, and it installs by itself when its turn comes. Don't resubmit.
 
 **When the phone can't be found** (`connect_phone`, or `waiting_for_device` saying the build Mac
 can't reach it) and the user may be away from the build Mac's network, run

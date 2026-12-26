@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -29,12 +28,13 @@ func NewDevice(d *Deps) *Device {
 	return &Device{d}
 }
 
-// devicePhases are the phases after the build; a restart in one of them resumes at install.
-var devicePhases = []api.State{api.StateInstalling, api.StateWaitingForDevice, api.StateLaunching}
-
-// Run builds (unless a restart found the build already done), then installs and launches.
+// Run builds, takes the phone, then installs and launches. A job that waited for the phone in the
+// queue, or was restarted after its build, goes straight to the install.
 func (p *Device) Run(jc *queue.JobCtx) error {
-	resume := jc.Job.ResumeFrom
+	kept := filepath.Join(jc.Dir, "device")
+	if app := keptApp(kept); app != "" && queue.Built(jc.Job) {
+		return swallow(p.resume(jc, app))
+	}
 	if err := jc.EnterWith(api.StatePreparing, "preparing workspace", recordSource); err != nil {
 		return err
 	}
@@ -46,14 +46,31 @@ func (p *Device) Run(jc *queue.JobCtx) error {
 	if err != nil {
 		return swallow(err)
 	}
-	kept := filepath.Join(jc.Dir, "device")
-	app := keptApp(kept)
-	if app == "" || !slices.Contains(devicePhases, resume) {
-		if app, err = p.build(jc, ws, kept); err != nil {
-			return swallow(err)
-		}
+	app, err := p.build(jc, ws, kept)
+	if err != nil {
+		return swallow(err)
+	}
+	if has, err := jc.TakePhone(); !has {
+		return err
 	}
 	return swallow(p.installAndLaunch(jc, ws, dev, app))
+}
+
+// resume installs the build the job kept. It has the phone already, so it doesn't generate the
+// project or run the pre commands again, which only a build needs.
+func (p *Device) resume(jc *queue.JobCtx, app string) error {
+	if err := jc.EnterWith(api.StateInstalling, "installing the build already made", recordSource); err != nil {
+		return err
+	}
+	ws, err := p.open(jc)
+	if err != nil {
+		return err
+	}
+	dev, err := p.pick(jc, ws)
+	if err != nil {
+		return err
+	}
+	return p.installAndLaunch(jc, ws, dev, app)
 }
 
 // Watch is never called: device jobs wait on the worker, for at most DeviceWait.

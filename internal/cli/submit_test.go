@@ -156,3 +156,36 @@ func TestSubmitJudgesAnUnlistedAppByTheOtherAppsEntry(t *testing.T) {
 		t.Fatalf("an unlisted app may submit what other apps can (it then fails at upload here): %v", err)
 	}
 }
+
+func TestEventsModeSaysAJobIsWaitingForThePhone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/events") {
+			_ = json.NewEncoder(w).Encode(api.Result{ID: "j1", Outcome: api.StateSucceeded})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i, ev := range []api.Event{
+			{State: api.StateQueued, Message: "queued"},
+			{State: api.StateBuilding, Message: "building"},
+			{State: api.StateQueued, Message: "built; waiting for the phone"},
+			{State: api.StateSucceeded, Message: "installed"},
+		} {
+			ev.Seq, ev.Kind = int64(i+1), api.EventTransition
+			b, _ := json.Marshal(ev)
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root, env := Root("test")
+	var out bytes.Buffer
+	env.Out, env.Err = &out, &bytes.Buffer{}
+	env.NewClient = func() (*client.Client, error) { return client.New(srv.URL, "tok"), nil }
+	root.SetArgs([]string{"wait", "j1", "--events"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 4 || lines[1] != "eve j1 queued: built; waiting for the phone" {
+		t.Fatalf("%q", lines)
+	}
+}

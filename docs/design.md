@@ -320,11 +320,19 @@ What jobs running at once must not share:
   unfinished jobs alone and retires warm devices only after hours unused.
 - *The paired iPhone.* `device` jobs, and `exec` jobs marked `phone` (`--phone`, or eve.yml
   `exec.phone` naming the script; the client decides, so an older server simply runs them one
-  at a time as before), take the phone as well as a slot, one at a time. A phone job that can't
-  have the phone is passed over, not waited on, so Simulator jobs behind it still start. When a
+  at a time as before), use the phone one at a time: an exec for its whole run, a `device` job
+  only from its install, since the build needs no phone. A phone job that can't have the phone is
+  passed over, not waited on, so Simulator jobs behind it still start. A device job that has built
+  and can't have the phone goes back to `queued` ("built; waiting for the phone …"), which gives
+  up its slot: jobs waiting for a held phone never fill the slots. It keeps its age, so it is ahead
+  of newer jobs for the next slot, and installs the build it kept. A checkout's phone jobs run one
+  at a time, oldest first, even while they build: an older build never replaces a newer one on
+  the phone, and clicks submitted after a device job wait for its install. When a
   phone job ends, the phone stays with its checkout for `device.hold` (default 5 minutes): a
   CarPlay session is several jobs (a check run, then clicks and screenshots), and another
-  checkout's job in between would break it. The hold lives in memory; a restart drops it.
+  checkout's job in between would break it. If the checkout's next phone job is a device job, the
+  phone also stays with it while that builds, however long. The hold lives in memory; a restart
+  drops it.
 
 There is no lock to take or release: a job says what it needs, and the queue is the wait. An
 agent that dies mid-session costs other checkouts at most the hold.
@@ -408,7 +416,8 @@ timeout, cancellation). Every xcodebuild call writes its full log to `jobs/<id>/
    `device.configuration`, or Release with `--release`), so the wait for the human happens after
    the slow part. A generic destination needs no reachable phone: the development profile already
    lists every registered device. The built app is kept in the job directory, so a restart in
-   `installing`/`waiting_for_device`/`launching` resumes at install without rebuilding.
+   `installing`/`waiting_for_device`/`launching`, or a wait for another job to be done with the
+   phone (§5.6), resumes at install without preparing or building again.
 3. Install, then launch with `--terminate-existing`, straight away: no lock-state check first.
    The old scripts never needed one (install works on a locked phone), and `lockState`'s
    `passcodeRequired` may only mean the phone has a passcode, which would make every job wait.
@@ -694,7 +703,8 @@ cheap tool call. No harness-specific login, thread ids or callbacks.
 - **Default mode:** progress lines on stderr, the result document on stdout (`--json` for
   agents), exit code = outcome (§5.2). Ends on a terminal state or `awaiting_confirmation` (76).
 - **`--events` mode:** every line on stdout stands alone, one per phase change
-  (`eve <job> archiving: archiving build 202610161907`), then
+  (`eve <job> archiving: archiving build 202610161907`; `queued` only when a job goes back to the
+  queue, saying why), then
   `eve <job> result <OUTCOME> <compact JSON>`. Made for harnesses that wake an agent per output
   line (Claude Code's `Monitor`), so an agent can react to a pause or a failure as it happens.
 - A server shutdown (e.g. a switch restarting the LaunchAgent) leaves the running job for
