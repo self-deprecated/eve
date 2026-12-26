@@ -804,7 +804,7 @@ eve version
 | `POST` | `/v1/jobs` | `{app, verb, source:{sha256\|path}, options, notifyUrls[], idempotencyKey}` → `201 {id}` (or `200` for an existing job) |
 | `GET` | `/v1/jobs` | filters `app`, `state`, `limit` |
 | `GET` | `/v1/jobs/{id}` | result document |
-| `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat |
+| `GET` | `/v1/jobs/{id}/events` | SSE, `Last-Event-ID`, 15 s heartbeat; clients reconnect when they stop for 45 s; ends at server shutdown |
 | `GET` | `/v1/jobs/{id}/logs/{phase}` | `?errors=1`, `?tail=N`, redacted |
 | `GET` | `/v1/jobs/{id}/artifacts/{name}` | |
 | `POST` | `/v1/jobs/{id}/cancel` | SIGINT to the process group, SIGKILL after 20 s; refused in `delivering` unless `?force=1` |
