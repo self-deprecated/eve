@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,15 +39,80 @@ func logFixture(t *testing.T, content []byte) (f *fixture, file, url string) {
 	return f, file, "/v1/jobs/" + j.ID + "/logs/archiving"
 }
 
-// scannedTail is what ?tail=n has always answered, for lines a Scanner can hold.
+// scannedTail is the ?tail=n of before logs were streamed, unchanged. It is right as long as no
+// line is over 4 MB.
 func scannedTail(b []byte, n int) string {
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(nil, 4<<20)
+	sc := bufio.NewScanner(strings.NewReader(string(b)))
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var lines []string
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
+		if len(lines) > n {
+			lines = lines[1:]
+		}
 	}
-	return strings.Join(lines[max(0, len(lines)-n):], "\n") + "\n"
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func sameTail(t *testing.T, log []byte, n int) {
+	t.Helper()
+	f, size := bytes.NewReader(log), int64(len(log))
+	off, err := tailOffset(f, size, n)
+	var got bytes.Buffer
+	if err == nil {
+		err = copyLines(&got, f, off, size)
+	}
+	if want := scannedTail(log, n); err != nil || got.String() != want {
+		t.Fatalf("tail=%d of a %d byte log ending %q: %d bytes, want %d, err %v", n, size, log[max(0, len(log)-20):], got.Len(), len(want), err)
+	}
+}
+
+func TestLogTailMatchesTheScanner(t *testing.T) {
+	const block = 64 << 10
+	cases := 0
+	// Every run of three of CR, LF and x, at every place across a block's edge, counted from the
+	// start of the log (as it is copied) and from its end (as the tail is looked for).
+	for word := range 27 {
+		run := make([]byte, 3)
+		for i := range run {
+			run[i] = "\r\nx"[word%3]
+			word /= 3
+		}
+		for at := block - 4; at <= block+1; at++ {
+			log := bytes.Repeat([]byte("y"), 2*block)
+			copy(log[at:], run)
+			for _, n := range []int{1, 2, 4, 1 << 30} {
+				sameTail(t, log, n)
+				sameTail(t, log[:at+3], n)
+				cases += 2
+			}
+		}
+	}
+	rng := rand.New(rand.NewSource(1))
+	for i := range 5000 {
+		size := rng.Intn(200)
+		if i%250 == 0 {
+			size = rng.Intn(4 * block)
+		}
+		log := make([]byte, size)
+		_, _ = rng.Read(log) // every byte value
+		for ends := rng.Intn(size/4 + 1); ends > 0; ends-- {
+			log[rng.Intn(size)] = "\r\n"[rng.Intn(2)]
+		}
+		sameTail(t, log, 1+rng.Intn(size+5)) // up to more lines than there are
+		cases++
+	}
+	t.Logf("%d cases", cases)
+}
+
+func FuzzLogTail(f *testing.F) {
+	f.Add([]byte("a\r\nb\r"), 1, uint16(3))
+	f.Fuzz(func(t *testing.T, log []byte, n int, pad uint16) {
+		if n > 0 {
+			sameTail(t, log, n)
+			sameTail(t, slices.Concat(log, bytes.Repeat([]byte("y"), int(pad)), log), n) // over block edges
+		}
+	})
 }
 
 func TestLogIsServedWholeOrByItsLastLines(t *testing.T) {
@@ -131,6 +197,65 @@ func TestLogStillBeingWrittenIsServedAsItWas(t *testing.T) {
 	}
 	if w := f.serve(url+"?tail=50000", appendMore); w.n != 50000*5 {
 		t.Errorf("tail: %d bytes, want %d", w.n, 50000*5)
+	}
+}
+
+// firstWrite calls hook after a response's first write.
+type firstWrite struct {
+	http.ResponseWriter
+	hook func()
+}
+
+func (w *firstWrite) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if w.hook != nil {
+		w.hook()
+		w.hook = nil
+	}
+	return n, err
+}
+
+func TestLogDeletedOrTruncatedWhileServed(t *testing.T) {
+	log := bytes.Repeat([]byte("line\n"), 100<<10)
+	f, file, url := logFixture(t, nil)
+	for name, tc := range map[string]struct {
+		change func() error
+		cut    bool
+	}{
+		"deleted":   {func() error { return os.Remove(file) }, false}, // the open file stays readable
+		"truncated": {func() error { return os.Truncate(file, 1000) }, true},
+	} {
+		if name == "deleted" && runtime.GOOS == "windows" {
+			continue // an open file can't be deleted there; the server runs on macOS
+		}
+		for _, q := range []string{"", "?tail=100000"} {
+			if err := os.WriteFile(file, log, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				f.s.Handler().ServeHTTP(&firstWrite{w, func() {
+					if err := tc.change(); err != nil {
+						t.Error(err)
+					}
+				}}, r)
+			}))
+			req, _ := http.NewRequest("GET", srv.URL+url+q, nil)
+			req.Header.Set("Authorization", "Bearer "+f.tok)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			srv.Close()
+			whole := len(log)
+			if q != "" {
+				whole = 100000 * 5
+			}
+			if tc.cut != (err != nil) || !tc.cut && len(b) != whole {
+				t.Errorf("%s log%s: %d bytes of %d, err %v", name, q, len(b), whole, err)
+			}
+		}
 	}
 }
 

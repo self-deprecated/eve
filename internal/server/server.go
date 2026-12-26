@@ -428,7 +428,7 @@ func (s *Server) getLog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if err := copyLines(w, io.NewSectionReader(f, off, size-off)); err != nil {
+		if err := copyLines(w, f, off, size); err != nil {
 			panic(http.ErrAbortHandler) // drop the connection, so the client sees the cut
 		}
 	} else {
@@ -770,19 +770,20 @@ func tailOffset(f io.ReaderAt, size int64, n int) (int64, error) {
 	return 0, nil
 }
 
-// copyLines copies r to w with CRLF line ends turned into LF and the last line always ended.
-func copyLines(w io.Writer, r io.Reader) error {
+// copyLines copies f from off to size to w, with CRLF line ends turned into LF and the last line
+// always ended. A file that got shorter meanwhile is an error.
+func copyLines(w io.Writer, f io.ReaderAt, off, size int64) error {
 	buf := make([]byte, 64<<10)
-	var last byte
+	last := byte(0)
 	held := 0 // 1 when buf[0] is a CR held back until the byte after it is known
-	for {
-		n, err := r.Read(buf[held:])
-		b := buf[:held+n]
-		if n > 0 {
-			last = b[len(b)-1]
+	for off < size {
+		b := buf[:min(int64(len(buf)), int64(held)+size-off)]
+		if _, err := f.ReadAt(b[held:], off); err != nil {
+			return err
 		}
+		off += int64(len(b) - held)
 		held = 0
-		if last == '\r' {
+		if last = b[len(b)-1]; last == '\r' {
 			b, held = b[:len(b)-1], 1
 		}
 		if bytes.Contains(b, []byte("\r\n")) {
@@ -792,15 +793,10 @@ func copyLines(w io.Writer, r io.Reader) error {
 			return err
 		}
 		buf[0] = '\r' // read again only when held
-		if errors.Is(err, io.EOF) {
-			if last != '\n' {
-				_, err = w.Write([]byte("\n"))
-				return err
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
 	}
+	if last != '\n' {
+		_, err := w.Write([]byte("\n"))
+		return err
+	}
+	return nil
 }
