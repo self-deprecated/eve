@@ -43,16 +43,27 @@ func (s *Store) RegisterWarmSimulator(ctx context.Context, id, name, job, warm s
 	return err
 }
 
-// UseWarmSimulator hands a warm device to the next check.
-func (s *Store) UseWarmSimulator(ctx context.Context, id, job string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE simulators SET job_id=?,uses=uses+1,used_at=? WHERE udid=? AND warm<>''`, job, ms(at), id)
-	return err
+// UseWarmSimulator hands a warm device to the next check, and reports whether it got it: not if
+// the device was retired meanwhile. Only warm devices are handed out and only retired ones are
+// shut down or deleted, so each device goes one way or the other, whatever runs at once.
+func (s *Store) UseWarmSimulator(ctx context.Context, id, job string, at time.Time) (bool, error) {
+	return changed(s.db.ExecContext(ctx, `UPDATE simulators SET job_id=?,uses=uses+1,used_at=? WHERE udid=? AND warm<>''`, job, ms(at), id))
 }
 
-// RetireWarmSimulator stops sharing a warm device and releases it for shutdown and deletion.
-func (s *Store) RetireWarmSimulator(ctx context.Context, id string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE simulators SET warm='',released_at=? WHERE udid=? AND warm<>''`, ms(at), id)
-	return err
+// RetireWarmSimulator stops sharing a warm device and releases it for shutdown and deletion, on
+// behalf of job (empty for the sweep). It reports false, changing nothing, while another
+// unfinished job has the device.
+func (s *Store) RetireWarmSimulator(ctx context.Context, id, job string, at time.Time) (bool, error) {
+	return changed(s.db.ExecContext(ctx, `UPDATE simulators SET warm='',released_at=? WHERE udid=? AND warm<>''
+		AND (job_id=? OR job_id IN (SELECT id FROM jobs WHERE jobs.id=simulators.job_id AND state IN (`+terminalList+`)))`, ms(at), id, job))
+}
+
+func changed(r sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := r.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) Simulators(ctx context.Context) ([]Simulator, error) {

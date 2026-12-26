@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Queued jobs no longer wait for housekeeping
+- The Simulator sweep and the hourly retention pass run beside the queue instead of in it, so a
+  queued job starts at once rather than after them (up to a minute when `simctl` hung). A check
+  that wants a Simulator during a sweep waits for the device the sweep is on, not for all.
+- Retention looks up only the jobs whose directories still exist, not every job ever finished.
+- A job queued while `eve run` has the build Mac starts within about 0.2 s of its end, not up to 5 s.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

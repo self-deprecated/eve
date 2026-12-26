@@ -46,8 +46,9 @@ type Queue struct {
 	AfterCommit func()
 	// OrphanGrace is how long orphaned process groups get after SIGINT on recovery.
 	OrphanGrace time.Duration
-	// Maintain runs under the host lock, after recovery and whenever a slot is free; jobs may be
-	// running meanwhile, so it must leave their Simulators alone.
+	// Maintain runs under the host lock, after recovery and then at most once a minute while a
+	// slot is free. It runs beside the worker, never beside itself; jobs may start and run
+	// meanwhile, so it must leave their Simulators alone, and return when ctx ends.
 	Maintain func(context.Context)
 	// Slots is how many jobs run at once (at least one).
 	Slots int
@@ -61,11 +62,42 @@ type Queue struct {
 	watching map[string]bool
 	slots    []string // job id in each slot, "" when free
 	phone    phoneUse
-	// lastPrune is when the worker last applied the retention rules (prune.go).
-	lastPrune time.Time
-	// hostUnlock releases the host lock; only Run's goroutine touches it.
-	hostUnlock func()
-	jobs       sync.WaitGroup
+	// sweeping is Maintain, pruning the retention rules (prune.go).
+	sweeping, pruning chore
+	maintainEvery     time.Duration
+	// hostUnlock releases the host lock; only Run's goroutine touches it, and hostWaiting.
+	hostUnlock  func()
+	hostWaiting bool           // another process has the host lock, and that is logged
+	jobs        sync.WaitGroup // running jobs and chores
+}
+
+const (
+	// hostRetryEvery is how soon the worker tries again for a host lock that queued jobs wait for.
+	hostRetryEvery = 200 * time.Millisecond
+)
+
+// chore is housekeeping done off Run's goroutine, so that queued jobs start meanwhile.
+type chore struct {
+	running bool
+	ended   time.Time
+}
+
+// background runs do on its own goroutine, unless c is still running or ended less than every
+// ago. Only Run's goroutine calls it; Run waits for do before it returns.
+func (q *Queue) background(c *chore, every time.Duration, do func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if c.running || time.Since(c.ended) < every {
+		return
+	}
+	c.running = true
+	q.jobs.Go(func() {
+		do()
+		q.mu.Lock()
+		c.running, c.ended = false, time.Now()
+		q.mu.Unlock()
+		q.Kick() // an idle worker gives up the host lock
+	})
 }
 
 // phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
@@ -112,7 +144,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 	}
 	return &Queue{
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
-		OrphanGrace: 20 * time.Second, Slots: 1,
+		OrphanGrace: 20 * time.Second, Slots: 1, maintainEvery: time.Minute,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
 	}
 }
@@ -143,25 +175,46 @@ func (q *Queue) Run(ctx context.Context) error {
 	for {
 		q.startWatchers(ctx)
 		q.expireConfirmations(ctx)
-		q.prunePeriodically(ctx)
+		q.background(&q.pruning, pruneEvery, func() { q.pruneAndLog(ctx) })
 		if err := q.fill(ctx); err != nil {
 			q.Log.Error("worker", "err", err)
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-q.kick:
-		case <-tick.C:
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-q.kick:
+				waiting = false
+			case <-tick.C:
+				waiting = false
+			case <-q.hostRetry(ctx):
+				if err := q.fill(ctx); err != nil {
+					q.Log.Error("worker", "err", err)
+				}
+			}
 		}
 	}
 }
 
+// hostRetry fires when it is time to try again for a host lock another process has: soon while
+// jobs are queued, never (nil) otherwise, when the tick is enough.
+func (q *Queue) hostRetry(ctx context.Context) <-chan time.Time {
+	if !q.hostWaiting {
+		return nil
+	}
+	if queued, err := q.Store.HasQueued(ctx); err != nil || !queued {
+		return nil
+	}
+	return time.After(hostRetryEvery)
+}
+
 // fill starts queued jobs in free slots, in queue order, skipping a phone job while the phone is
-// someone else's. It holds the host lock while any job runs, so `eve run` and the server never
-// build at once, and gives it up when the server is idle.
+// someone else's. It holds the host lock while any job or Maintain runs, so `eve run` and the
+// server never build at once, nor does `eve run` start during a Simulator sweep, and gives it up
+// when the server is idle.
 func (q *Queue) fill(ctx context.Context) error {
 	defer func() {
-		if q.busy() == 0 {
+		if q.busy() == 0 && !q.maintaining() {
 			q.releaseHost()
 		}
 	}()
@@ -171,13 +224,16 @@ func (q *Queue) fill(ctx context.Context) error {
 	if q.hostUnlock == nil {
 		unlock, err := Lock(q.DataDir, false)
 		if err != nil {
-			q.Log.Info("worker waiting for host lock", "err", err)
+			if !q.hostWaiting {
+				q.Log.Info("worker waiting for host lock", "err", err)
+			}
+			q.hostWaiting = errors.Is(err, flock.ErrLocked)
 			return nil
 		}
-		q.hostUnlock = unlock
+		q.hostUnlock, q.hostWaiting = unlock, false
 	}
 	if q.Maintain != nil {
-		q.Maintain(ctx)
+		q.background(&q.sweeping, q.maintainEvery, func() { q.Maintain(ctx) })
 	}
 	queued, err := q.Store.Queued(ctx)
 	if err != nil {
@@ -190,6 +246,12 @@ func (q *Queue) fill(ctx context.Context) error {
 		q.start(ctx, j)
 	}
 	return nil
+}
+
+func (q *Queue) maintaining() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.sweeping.running
 }
 
 func (q *Queue) releaseHost() {
