@@ -13,8 +13,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
-        part: ["spm.py", "expo.py check", "arch.py timing", "arch.py cases", "expo.py archive"]
+        part: ["expo.py after", "arch.py cases", "arch.py reuse", "expo.py install", "expo.py archive", "expo.py today"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,4 +29,4 @@ jobs:
           go build -o "$RUNNER_TEMP/eve" ./cmd/eve
       - run: |
           set -- ${{ matrix.part }}
-          python3 -u "exp/$1" "$RUNNER_TEMP/eve" ${2:-}
+          EXP_MINUTES=41 python3 -u "exp/$1" "$RUNNER_TEMP/eve" ${2:-}

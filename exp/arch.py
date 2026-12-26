@@ -27,7 +27,8 @@ def verdict(what, a, b):
     say(f"VERDICT {what}: " + ("IDENTICAL, every byte outside asset catalogue timestamps" if not c else f"{len(c)} differ: " + " || ".join(c[:12])))
 
 if MODE in ("today", "reuse"):
-    app.generate(); w(SRC + "/eve.yml", "app: demo\nproject: {xcodegen: project.yml, scheme: Demo}\n")
+    app.generate(); pl = open(SRC + "/App/Info.plist").read(); assert "<string>1</string>" in pl
+    w(SRC + "/App/Info.plist", pl.replace("<string>1</string>", "<string>$(CURRENT_PROJECT_VERSION)</string>")); w(SRC + "/eve.yml", "app: demo\nproject: {xcodegen: project.yml, scheme: Demo}\n")
     F, C = "FeatureB/FeatureB010.swift", "Core/Core010.swift"
     if MODE == "today":
         for i in range(3): run(f"today, archive {i+1}, same tree", inc=False)
