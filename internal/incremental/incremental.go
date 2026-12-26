@@ -57,11 +57,18 @@ type state struct {
 	Boot       string    `json:"boot"`
 	Salt       string    `json:"salt"`
 	Inputs     string    `json:"inputs"`
+	Checkout   string    `json:"checkout"` // whose tree was built last
+}
+
+// cleanDue reports whether the derived data must be emptied before the next build, whatever changed.
+func (s state) cleanDue(now time.Time) bool {
+	return now.Sub(s.CleanAt) >= CleanAfter || s.CleanAt.After(now) || s.Builds >= CleanBuilds
 }
 
 // Tree is one job's source directory, and the derived data it is built into.
 type Tree struct {
-	Src string // where the job puts its source; absent after Open
+	Src      string // where the job puts its source; absent after Open
+	Checkout string // which checkout the source is from, if known; for Look
 
 	work, derived string
 	lock          *os.File
@@ -164,7 +171,7 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 		p.Reason = "Xcode, the server's settings or a secret changed"
 	case t.st.CleanAt.IsZero():
 		p.Reason = "the last clean build was cut short"
-	case now.Sub(t.st.CleanAt) >= CleanAfter || t.st.CleanAt.After(now) || t.st.Builds >= CleanBuilds:
+	case t.st.cleanDue(now):
 		p.Reason = "eve does so once a day and every 50 builds"
 	case !cur.closed():
 		p.Reason = "a symlink leads out of the source, where eve can't tell what changed"
@@ -191,7 +198,7 @@ func (t *Tree) Ready(inputs []byte, now time.Time) (Plan, error) {
 		newest = 0
 	}
 	stamp := nextStamp(newest, now)
-	t.st.Stamp, t.st.Inputs, t.st.Boot = stamp, digest, boot
+	t.st.Stamp, t.st.Inputs, t.st.Boot, t.st.Checkout = stamp, digest, boot, t.Checkout
 	if p.Clean {
 		if err := t.empty(now); err != nil { // saves the state too
 			return Plan{}, err
@@ -343,6 +350,34 @@ func (t *Tree) Close() {
 func (t *Tree) unlock() {
 	_ = flock.Unlock(t.lock)
 	_ = t.lock.Close()
+}
+
+// Warmth is how much a build may save by using a derived data directory, as far as its records say.
+type Warmth struct {
+	level int   // 0: everything compiles; 1: only what changed; 2: and the last tree was the same checkout's
+	last  int64 // when it was last built, in Unix seconds; 0 if never
+}
+
+// Look judges a derived data directory no job is using, for a build from checkout. It is a guess:
+// Ready decides.
+func Look(derived, checkout string, now time.Time) Warmth {
+	st, known := readState(derived + workExt)
+	if !known {
+		return Warmth{}
+	}
+	w := Warmth{last: st.Stamp}
+	if st.Built && st.Boot == bootID() && !st.cleanDue(now) {
+		w.level = 1
+		if checkout != "" && checkout == st.Checkout {
+			w.level = 2
+		}
+	}
+	return w
+}
+
+// Better reports whether w promises a faster build than o; of equals, the last built is closest.
+func (w Warmth) Better(o Warmth) bool {
+	return w.level > o.level || w.level == o.level && w.last > o.last
 }
 
 // Remove forgets the source directory that belongs to derived: the next Open starts clean.

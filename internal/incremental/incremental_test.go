@@ -540,3 +540,51 @@ func TestPlanString(t *testing.T) {
 }
 
 func lockNow(f *os.File) error { return flock.Lock(f, false) }
+
+func TestLookPrefersWhatSavesMost(t *testing.T) {
+	dir := t.TempDir()
+	build := func(name, checkout string, now time.Time) string {
+		t.Helper()
+		derived := filepath.Join(dir, name)
+		tr := open(t, derived)
+		defer tr.Close()
+		tr.Checkout = checkout
+		put(t, tr.Src, abc(), now)
+		if _, err := tr.Ready([]byte("in"), now); err != nil {
+			t.Fatal(err)
+		}
+		fakeXcode{derived}.build(t, tr.Src, -1)
+		if err := tr.Built(true, nil, now); err != nil {
+			t.Fatal(err)
+		}
+		return derived
+	}
+	own, recent := build("own", "ws/a", start), build("recent", "ws/b", start.Add(time.Hour))
+	cut := build("cut", "ws/a", start.Add(2*time.Hour))
+	open(t, cut).Close() // opened and closed without building: as it was
+	now := start.Add(3 * time.Hour)
+	look := func(derived, checkout string) Warmth { return Look(derived, checkout, now) }
+	better := func(what string, a, b Warmth) {
+		t.Helper()
+		if !a.Better(b) || b.Better(a) {
+			t.Errorf("%s: %+v is not better than %+v", what, a, b)
+		}
+	}
+	never := look(filepath.Join(dir, "never"), "ws/a")
+	better("the same checkout, built last", look(cut, "ws/a"), look(own, "ws/a"))
+	better("the same checkout before a later build of another", look(own, "ws/a"), look(recent, "ws/a"))
+	better("the last built for a new checkout", look(recent, "ws/c"), look(own, "ws/c"))
+	better("the last built for a client that names no checkout", look(recent, ""), look(own, ""))
+	better("any build before none", look(own, "ws/c"), never)
+
+	tr := open(t, cut)
+	put(t, tr.Src, abc(), now)
+	if _, err := tr.Ready([]byte("in"), now); err != nil {
+		t.Fatal(err)
+	}
+	tr.Close() // killed while building: everything compiles again
+	better("a finished build before one cut short", look(recent, "ws/a"), look(cut, "ws/a"))
+
+	now = start.Add(CleanAfter) // own is due to be emptied, recent is not
+	better("what will not be emptied", look(recent, "ws/a"), look(own, "ws/a"))
+}
