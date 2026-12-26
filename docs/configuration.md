@@ -170,9 +170,8 @@ xcode: "26"                        # refuse to build with another Xcode ("26" ma
 group, so the check an agent runs on every change stays short.
 
 **Slots and the phone.** The server runs `slots` jobs at once. Jobs that use the paired iPhone
-(`device`, and `exec` with `--phone` or a command naming a script in `exec.phone`) use it one at
-a time; a phone job waits for it while other jobs pass. A `device` job builds first and needs the
-phone only to install; while it waits for the phone it is `queued` and takes no slot. When one ends, the phone
+(`device`, and `exec` with `--phone` or a command naming a script in `exec.phone`) also take the
+phone, one at a time; a phone job waits for it while other jobs pass. When one ends, the phone
 stays with that checkout for `device.hold`, so a CarPlay run followed by a few clicks isn't
 interleaved with another checkout's. Exec scripts that drive a Simulator must create their own
 device (by UDID) and use their own ports and derived data, since another job's script may run

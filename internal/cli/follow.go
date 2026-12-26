@@ -44,7 +44,7 @@ func follow(ctx context.Context, env *Env, c *client.Client, id string, w waitFl
 		OnEvent: func(ev api.Event) {
 			switch {
 			case w.events:
-				if ev.Kind == api.EventTransition && (ev.State != api.StateQueued || ev.Message != "queued") {
+				if ev.Kind == api.EventTransition && ev.State != api.StateQueued {
 					_, _ = fmt.Fprintln(env.Out, eventLine(id, ev))
 				}
 			case !w.quiet && !env.JSON && ev.Message != "":

@@ -2,12 +2,11 @@
 
 ## Unreleased
 
-### Device jobs build without the phone
-- A `device` job takes the phone when it is ready to install, not when it starts, so it builds
-  while another checkout uses or keeps the phone. If the phone isn't free by then, the job goes
-  back to `queued`, saying it waits for the phone, gives its slot to other jobs, and later
-  installs the build it made. `--events` prints a line for that.
-- A checkout's own phone jobs still run one at a time, in the order submitted.
+### Device jobs build while they wait for the phone
+- While another checkout has the phone and the server is otherwise idle, the first waiting
+  `device` job builds, then waits for the phone in `installing` without taking a slot. A job that
+  needs the slot meanwhile gets it: the early build stops and starts again later. Needs `slots`
+  of at least 2.
 
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds

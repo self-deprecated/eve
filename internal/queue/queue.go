@@ -55,8 +55,8 @@ type Queue struct {
 	// goes before other checkouts' (docs/design.md §5.6).
 	PhoneHold time.Duration
 
-	// phoneJobs is the checkout of each running job that uses the phone, now or after its build.
-	phoneJobs map[string]string
+	// early is the device jobs that build, or have built, before the phone is theirs (early.go).
+	early map[string]*earlyJob
 
 	kick     chan struct{}
 	mu       sync.Mutex
@@ -69,6 +69,20 @@ type Queue struct {
 	// hostUnlock releases the host lock; only Run's goroutine touches it.
 	hostUnlock func()
 	jobs       sync.WaitGroup
+}
+
+// phoneUse is who has the paired iPhone: a running job, or the checkout whose phone job just
+// ended, until a moment after.
+type phoneUse struct {
+	busy      bool
+	job       string // the job using it, while busy
+	workspace string
+	until     time.Time
+}
+
+// UsesPhone reports whether j runs on the paired iPhone, which only one job at a time may do.
+func UsesPhone(j store.Job) bool {
+	return j.Verb == api.VerbDevice || j.Request.Options.Phone
 }
 
 type running struct {
@@ -103,7 +117,7 @@ func New(st *store.Store, dataDir string, pipelines map[api.Verb]Pipeline, route
 		Store: st, Hub: NewHub(), Pipelines: pipelines, Route: route, DataDir: dataDir, Log: log,
 		OrphanGrace: 20 * time.Second, Slots: 1,
 		kick: make(chan struct{}, 1), running: map[string]*running{}, watching: map[string]bool{},
-		phoneJobs: map[string]string{},
+		early: map[string]*earlyJob{},
 	}
 }
 
@@ -151,13 +165,10 @@ func (q *Queue) Run(ctx context.Context) error {
 // build at once, and gives it up when the server is idle.
 func (q *Queue) fill(ctx context.Context) error {
 	defer func() {
-		if q.busy() == 0 {
+		if q.idle() {
 			q.releaseHost()
 		}
 	}()
-	if q.free() == 0 {
-		return nil
-	}
 	if q.hostUnlock == nil {
 		unlock, err := Lock(q.DataDir, false)
 		if err != nil {
@@ -166,22 +177,14 @@ func (q *Queue) fill(ctx context.Context) error {
 		}
 		q.hostUnlock = unlock
 	}
-	if q.Maintain != nil {
+	if q.Maintain != nil && q.free() > 0 {
 		q.Maintain(ctx)
 	}
-	queued, turns, err := q.queued(ctx)
+	queued, err := q.Store.Queued(ctx)
 	if err != nil {
 		return err
 	}
-	for _, j := range queued {
-		if q.free() == 0 {
-			break
-		}
-		if UsesPhone(j) && turns[j.Workspace] != j.ID {
-			continue // behind another phone job of its checkout
-		}
-		q.start(ctx, j)
-	}
+	q.assign(ctx, queued)
 	return nil
 }
 
@@ -213,37 +216,51 @@ func (q *Queue) free() int {
 	return n
 }
 
-// busy is the number of running jobs.
-func (q *Queue) busy() int {
+// idle reports whether no job is building, testing or using the phone.
+func (q *Queue) idle() bool {
 	q.mu.Lock()
-	n := len(q.slotsLocked())
-	q.mu.Unlock()
-	return n - q.free()
+	defer q.mu.Unlock()
+	return !q.phone.busy && !slices.ContainsFunc(q.slotsLocked(), func(id string) bool { return id != "" })
+}
+
+// phoneFreeLocked reports whether a phone job from workspace may start; the caller holds q.mu.
+func (q *Queue) phoneFreeLocked(workspace string) bool {
+	p := q.phone
+	return !p.busy && (p.workspace == "" || p.workspace == workspace || !time.Now().Before(p.until))
 }
 
 // start runs j in a free slot on its own goroutine, unless it is already running, no slot is
-// free, or it needs the phone now and the phone is someone else's. It reports whether j started.
-func (q *Queue) start(ctx context.Context, j store.Job) bool {
+// free, or it needs the phone and the phone is someone else's. An early job builds without the
+// phone (early.go). It reports whether j started.
+func (q *Queue) start(ctx context.Context, j store.Job, early bool) bool {
+	phone := UsesPhone(j) && !early
 	q.mu.Lock()
 	slots := q.slotsLocked()
 	slot := slices.Index(slots, "")
-	if slot < 0 || slices.Contains(slots, j.ID) || (phoneNow(j) && !q.phoneFreeLocked(j.Workspace)) {
+	if slot < 0 || slices.Contains(slots, j.ID) || (phone && !q.phoneFreeLocked(j.Workspace)) {
 		q.mu.Unlock()
 		return false
 	}
 	slots[slot] = j.ID
 	q.mu.Unlock()
 	// The list may be stale: the job may have run and ended since (only this goroutine starts
-	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled; and a job
-	// that finished building may have taken the phone.
+	// jobs, so with its slot reserved it can't start meanwhile), or been cancelled.
 	cur, err := q.Store.Get(ctx, j.ID)
+	if err == nil && cur.State == api.StateQueued && cur.Early != early {
+		cur, err = q.Store.Update(ctx, j.ID, func(j *store.Job) { j.Early = early })
+	}
 	q.mu.Lock()
-	if err != nil || cur.State != api.StateQueued || (phoneNow(cur) && !q.phoneFreeLocked(cur.Workspace)) {
+	if err != nil || cur.State != api.StateQueued {
 		slots[slot] = ""
 		q.mu.Unlock()
 		return false
 	}
-	q.startPhoneLocked(cur)
+	if phone {
+		q.phone = phoneUse{busy: true, job: j.ID}
+	}
+	if early {
+		q.early[j.ID] = &earlyJob{job: cur, phone: make(chan struct{})}
+	}
 	q.mu.Unlock()
 	j = cur
 	q.jobs.Add(1)
@@ -251,22 +268,25 @@ func (q *Queue) start(ctx context.Context, j store.Job) bool {
 		defer q.jobs.Done()
 		q.exec(ctx, j, slot)
 		q.mu.Lock()
-		q.slots[slot] = ""
-		q.endPhoneLocked(j)
+		if q.slots[slot] == j.ID { // an early job gave its slot up once built
+			q.slots[slot] = ""
+		}
+		delete(q.early, j.ID)
+		if q.phone.busy && q.phone.job == j.ID {
+			q.phone = phoneUse{}
+			if j.Workspace != "" && q.PhoneHold > 0 && ctx.Err() == nil {
+				q.phone = phoneUse{workspace: j.Workspace, until: time.Now().Add(q.PhoneHold)}
+				time.AfterFunc(q.PhoneHold, q.Kick) // another checkout's phone job may start then
+			}
+		}
 		q.mu.Unlock()
 		q.Kick() // fill the slot straight away
 	}()
 	return true
 }
 
-// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0. The host lock
-// makes it the only job running, so the phone is its own.
-func (q *Queue) Exec(ctx context.Context, j store.Job) {
-	q.mu.Lock()
-	q.phone = phoneUse{job: j.ID}
-	q.mu.Unlock()
-	q.exec(ctx, j, 0)
-}
+// Exec runs one job synchronously on the calling goroutine (`eve run`), as slot 0.
+func (q *Queue) Exec(ctx context.Context, j store.Job) { q.exec(ctx, j, 0) }
 
 func (q *Queue) exec(ctx context.Context, j store.Job, slot int) {
 	p := q.Pipelines[j.Verb]
@@ -322,13 +342,12 @@ func (q *Queue) settle(jc *JobCtx, err error) {
 	if cur.State.Terminal() || cur.State.Parked() || cur.State == api.StateWaitingForDevice {
 		return
 	}
-	if jc.requeued && cur.State == api.StateQueued { // for the phone; cancelled meanwhile, it ends here
-		if byUser {
-			_, _ = q.finish(context.Background(), cur.ID, api.StateCancelled, "cancelled", nil)
-		}
-		return
-	}
 	switch {
+	case errors.Is(jc.Ctx.Err(), context.Canceled) && !byUser && q.yielded(jc.Job.ID):
+		_, _ = q.transition(context.Background(), jc.Job.ID, store.Transition{
+			To: api.StateQueued, Message: "stopped building early: another job needs the slot, and the phone isn't free yet",
+			Mutate: func(j *store.Job) { j.ResumeFrom, j.Pgid = cur.State, 0 },
+		})
 	case errors.Is(jc.Ctx.Err(), context.Canceled) && !byUser:
 		// Shutdown, not a cancel: leave the job for Recover on the next start.
 		q.Log.Info("leaving job for restart recovery", "job", jc.Job.ID, "state", cur.State)
@@ -533,7 +552,10 @@ func (q *Queue) Recover(ctx context.Context) error {
 		if _, err := q.transition(ctx, j.ID, store.Transition{
 			To: api.StateQueued, Message: fmt.Sprintf("server restarted during %s; resuming", resume),
 			Mutate: func(j *store.Job) {
-				j.ResumeFrom, j.Priority, j.Pgid = resume, 10, 0
+				j.ResumeFrom, j.Pgid = resume, 0
+				if !j.Early { // its turn hadn't come, so it keeps its place in the queue
+					j.Priority = 10
+				}
 				j.PhaseAttempts++
 			},
 		}); err != nil {

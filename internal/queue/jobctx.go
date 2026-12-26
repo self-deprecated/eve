@@ -22,8 +22,6 @@ type JobCtx struct {
 	// once, so a slot's build directories are its own.
 	Slot int
 	q    *Queue
-	// requeued is set once TakePhone has put the job back in the queue.
-	requeued bool
 }
 
 func (q *Queue) newJobCtx(ctx context.Context, j store.Job) *JobCtx {
@@ -136,21 +134,6 @@ func (jc *JobCtx) Park(s api.State, deadline time.Time, msg string, mutate func(
 			mutate(j)
 		}
 	}})
-}
-
-// TakePhone makes the paired iPhone the job's until it ends. While the phone is someone else's, it
-// puts the job back in the queue instead, to resume at installing, and returns false: the pipeline
-// then returns, which gives the slot to a job that can use it (docs/design.md §5.6).
-func (jc *JobCtx) TakePhone() (bool, error) {
-	if jc.q.takePhone(jc.Job) {
-		return true, nil
-	}
-	err := jc.apply(store.Transition{
-		To: api.StateQueued, Message: "built; waiting for the phone, which is another job's for now",
-		Mutate: func(j *store.Job) { j.ResumeFrom, j.Pgid = api.StateInstalling, 0 },
-	})
-	jc.requeued = err == nil
-	return false, err
 }
 
 // LogPath returns the log file for a phase, creating the directory.

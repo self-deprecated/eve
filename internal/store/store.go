@@ -143,6 +143,7 @@ var migrations = []string{
 	`ALTER TABLE simulators ADD COLUMN warm TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE simulators ADD COLUMN uses INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE simulators ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE jobs ADD COLUMN early INTEGER NOT NULL DEFAULT 0`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -185,6 +186,7 @@ type Job struct {
 	UploadIntent   string    // non-empty once delivery was attempted (docs/design.md §5.5)
 	ResumeFrom     api.State // where a requeued job continues (restart recovery, size confirmation)
 	Confirmation   string    // the agent's reason when it confirmed a size-guard pause
+	Early          bool      // building, or built, before its turn on the phone (docs/design.md §5.6)
 	Pgid           int
 	Priority       int
 	PhaseAttempts  int
@@ -769,7 +771,7 @@ type querier interface {
 
 const jobColumns = `id, app, verb, state, phase, idempotency_key, source_sha, request, result, build_version, build_number,
 	upload_intent, pgid, priority, phase_attempts, deadline_at, token_name, requester, created_at, updated_at, started_at, finished_at,
-	resume_from, confirmation, workspace, fingerprint, shared`
+	resume_from, confirmation, workspace, fingerprint, shared, early`
 
 func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
 	var j Job
@@ -777,7 +779,7 @@ func scanJob(sc interface{ Scan(...any) error }) (Job, error) {
 	var deadline, created, updated, started, finished int64
 	if err := sc.Scan(&j.ID, &j.App, &verb, &state, &phase, &j.IdempotencyKey, &j.SourceSHA, &req, &res, &j.BuildVersion,
 		&j.BuildNumber, &j.UploadIntent, &j.Pgid, &j.Priority, &j.PhaseAttempts, &deadline, &j.TokenName, &j.Requester,
-		&created, &updated, &started, &finished, &resume, &j.Confirmation, &j.Workspace, &j.Fingerprint, &j.Shared); err != nil {
+		&created, &updated, &started, &finished, &resume, &j.Confirmation, &j.Workspace, &j.Fingerprint, &j.Shared, &j.Early); err != nil {
 		return Job{}, err
 	}
 	j.Verb, j.State, j.Phase, j.ResumeFrom = api.Verb(verb), api.State(state), api.State(phase), api.State(resume)
@@ -817,10 +819,10 @@ func updateJob(ctx context.Context, q querier, j Job) error {
 	req, _ := json.Marshal(j.Request)
 	res, _ := json.Marshal(j.Result)
 	_, err := q.ExecContext(ctx, `UPDATE jobs SET state=?, phase=?, request=?, result=?, build_version=?, build_number=?, upload_intent=?,
-		pgid=?, priority=?, phase_attempts=?, deadline_at=?, updated_at=?, started_at=?, finished_at=?, resume_from=?, confirmation=? WHERE id=?`,
+		pgid=?, priority=?, phase_attempts=?, deadline_at=?, updated_at=?, started_at=?, finished_at=?, resume_from=?, confirmation=?, early=? WHERE id=?`,
 		string(j.State), string(j.Phase), string(req), string(res), j.BuildVersion, j.BuildNumber, j.UploadIntent,
 		j.Pgid, j.Priority, j.PhaseAttempts, ms(j.DeadlineAt), ms(j.UpdatedAt), ms(j.StartedAt), ms(j.FinishedAt),
-		string(j.ResumeFrom), j.Confirmation, j.ID)
+		string(j.ResumeFrom), j.Confirmation, j.Early, j.ID)
 	return err
 }
 
