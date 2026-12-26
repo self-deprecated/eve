@@ -158,7 +158,6 @@ func UsesPhone(j store.Job) bool {
 
 type running struct {
 	cancel context.CancelFunc
-	phase  func() api.State
 
 	// mu orders Cancel against the end of a run: once settled, Cancel no longer relies on the
 	// runner and records the cancellation itself.
@@ -421,14 +420,15 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 	p := q.Pipelines[j.Verb]
 	jctx, cancel := context.WithCancel(ctx)
 	jc := q.newJobCtx(jctx, j)
-	jc.derived = derived
+	jc.stop, jc.derived = ctx, derived
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		cancel()
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		delete(q.derived, q.derivedData(j.App, j.Verb, derived))
 		q.mu.Unlock()
 	}()
@@ -437,7 +437,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 		return
 	}
 	err := p.Run(jc)
-	q.settle(jc, err)
+	q.settle(jc, r, err)
 }
 
 func (q *Queue) cancelledByUser(id string) bool {
@@ -452,6 +452,14 @@ func (q *Queue) cancelledByUser(id string) bool {
 	return r.byUser
 }
 
+// forgetLocked drops job id's runner r; q.mu is held. A parked job's watcher may have taken its
+// place while the worker was still finishing, and must stay for Cancel to find.
+func (q *Queue) forgetLocked(id string, r *running) {
+	if q.running[id] == r {
+		delete(q.running, id)
+	}
+}
+
 func (q *Queue) runner(id string) *running {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -459,12 +467,9 @@ func (q *Queue) runner(id string) *running {
 }
 
 // settle makes sure a job that returned from its pipeline is terminal or parked.
-func (q *Queue) settle(jc *JobCtx, err error) {
-	byUser := false
-	if r := q.runner(jc.Job.ID); r != nil {
-		byUser = r.settle()
-	}
-	cur, gerr := q.Store.Get(context.Background(), jc.Job.ID)
+func (q *Queue) settle(jc *JobCtx, r *running, err error) {
+	byUser := r.settle()
+	cur, gerr := jc.stored()
 	if gerr != nil {
 		q.Log.Error("settle", "job", jc.Job.ID, "err", gerr)
 		return
@@ -519,20 +524,22 @@ func (q *Queue) watch(ctx context.Context, j store.Job) {
 	jctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jc := q.newJobCtx(jctx, j)
+	jc.stop = ctx
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel, phase: func() api.State { return jc.Job.State }}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		q.mu.Unlock()
 	}()
 	if err := p.Watch(jc); err != nil {
 		q.Log.Warn("watcher", "job", j.ID, "err", err)
 	}
-	if r := q.runner(j.ID); r != nil && r.settle() {
-		if cur, err := q.Store.Get(context.Background(), j.ID); err == nil && !cur.State.Terminal() {
-			_, _ = q.finish(context.Background(), j.ID, api.StateCancelled, "cancelled", nil)
+	if r.settle() {
+		if cur, err := jc.stored(); err == nil && !cur.State.Terminal() {
+			_ = jc.finishDetached(api.StateCancelled, "cancelled", nil)
 		}
 	}
 }
@@ -546,6 +553,7 @@ func (q *Queue) expireConfirmations(ctx context.Context) {
 	for _, j := range jobs {
 		if !j.DeadlineAt.IsZero() && time.Now().After(j.DeadlineAt) {
 			jc := q.newJobCtx(ctx, j)
+			jc.stop = nil // the next tick tries again; the worker must not wait here
 			_ = jc.Fail("size.confirmation_timeout", "Nobody confirmed or rejected the size increase in time.",
 				"Resubmit, then `eve confirm` or fix the project.", func(j *store.Job) {
 					if j.Result.Size != nil {
@@ -627,7 +635,12 @@ func (q *Queue) Cancel(ctx context.Context, id string, force bool) (store.Job, e
 	if r := q.runner(id); r != nil {
 		r.mu.Lock()
 		if !r.settled {
-			if r.phase() == api.StateDelivering && !force {
+			// It may have moved on since; jc.Job is its goroutine's own, so ask the store.
+			if j, err = q.Store.Get(ctx, id); err != nil {
+				r.mu.Unlock()
+				return j, err
+			}
+			if j.State == api.StateDelivering && !force {
 				r.mu.Unlock()
 				return j, ErrNotCancellable
 			}
@@ -704,9 +717,11 @@ func (q *Queue) Recover(ctx context.Context) error {
 		}
 		resume := j.State
 		if j.ResumeFrom == resume && j.PhaseAttempts >= 1 {
-			_, _ = q.finish(ctx, j.ID, api.StateInterrupted, fmt.Sprintf("interrupted twice in %s", resume), func(j *store.Job) {
+			if _, err := q.finish(ctx, j.ID, api.StateInterrupted, fmt.Sprintf("interrupted twice in %s", resume), func(j *store.Job) {
 				j.Result.Failure = &api.Failure{Class: "eve.interrupted", Summary: fmt.Sprintf("The server stopped twice while this job was %s.", resume), By: "rules"}
-			})
+			}); err != nil {
+				return err
+			}
 			continue
 		}
 		if _, err := q.transition(ctx, j.ID, store.Transition{
