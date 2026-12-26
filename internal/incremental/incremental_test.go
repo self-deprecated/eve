@@ -725,7 +725,7 @@ func TestDiscard(t *testing.T) {
 // path stays, so it may not stay when one could come to another result.
 func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
 	derived := filepath.Join(t.TempDir(), "check")
-	files := map[string]string{"App/a.swift": "aaaa", "App/b.swift": "bbbb", "Kit/Package.swift": "pppp", "Kit/flag.txt": "cccc", "A.xcodeproj/project.pbxproj": "xxxx"}
+	files := map[string]string{"App/a.swift": "aaaa", "App/b.swift": "bbbb", "Kit/Package.swift": "pppp", "Kit/flag.txt": "cccc", "A.xcodeproj/project.pbxproj": "xxxx", ".git/index": "1", ".git/HEAD": "main"}
 	now, inputs := start, "in"
 	build := func(built bool) string {
 		t.Helper()
@@ -765,6 +765,9 @@ func TestTempDirStaysOnlyWhileCodeChanges(t *testing.T) {
 		{"code of another size", func() { files["App/a.swift"] = "a"; files["App/b.swift"] = "b" }, true},
 		{"the project", func() { files["A.xcodeproj/project.pbxproj"] = "XXXX" }, true},
 		{"the project and code", func() { files["A.xcodeproj/project.pbxproj"] = "x"; files["App/a.swift"] = "xx" }, true},
+		{"git's index", func() { files[".git/index"] = "2" }, true},
+		{"the branch", func() { files[".git/HEAD"] = "other" }, false},
+		{"a file named index", func() { files["App/index"] = "x" }, false},
 		{"a manifest", func() { files["Kit/Package.swift"] = "PPPP" }, false},
 		{"a versioned manifest", func() { files["Kit/Package@swift-6.0.swift"] = "x" }, false},
 		{"its contents", func() { files["Kit/Package@swift-6.0.swift"] = "y" }, false},
