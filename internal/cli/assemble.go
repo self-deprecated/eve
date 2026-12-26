@@ -41,11 +41,16 @@ type System struct {
 	Sources   source.Store
 	ASC       *asc.Client
 	Bridge    *bridge.Manager
+	Reuse     *pipeline.Reuse
 	Log       *slog.Logger
 }
 
 // Assemble opens the database and wires every package together.
-func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog.Logger) (*System, error) {
+func Assemble(_ context.Context, cfg *config.Server, version string, log *slog.Logger) (*System, error) {
+	return assemble(cfg, version, log, run.Exec{})
+}
+
+func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.Runner) (*System, error) {
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "jobs"), filepath.Join(cfg.DataDir, "sources"), filepath.Join(cfg.DataDir, "logs")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
@@ -62,13 +67,14 @@ func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog
 	}
 	sys := &System{
 		Config: cfg, Store: st, Sources: source.Store{Dir: filepath.Join(cfg.DataDir, "sources")}, ASC: ascClient,
-		Log: log,
+		Reuse: pipeline.NewReuse(cfg, st, runner, version), Log: log,
 	}
 
 	home, _ := os.UserHomeDir()
 	deps := &pipeline.Deps{
-		Config: cfg, Store: st, Runner: run.Exec{}, Sources: sourcesAdapter{sys.Sources},
-		Size: sizeAdapter{}, Classifier: classifierAdapter{},
+		Config: cfg, Store: st, Runner: runner, Sources: sourcesAdapter{sys.Sources},
+		Reuse: sys.Reuse,
+		Size:  sizeAdapter{}, Classifier: classifierAdapter{},
 		RedactLog: func(w io.Writer, secrets []string) io.WriteCloser {
 			return redact.New(redact.Options{Home: home, Secrets: secrets}).Writer(w)
 		},
@@ -129,6 +135,7 @@ func Assemble(ctx context.Context, cfg *config.Server, version string, log *slog
 		SizeDetails: sys.sizeDetails,
 		Doctor:      sys.Doctor,
 		ErrorLines:  func(b []byte, max int) []string { return classify.Excerpt(b, max) },
+		Reusable:    sys.Reuse.Find,
 		Bridge:      sys.Bridge,
 	}
 	if ascClient != nil {

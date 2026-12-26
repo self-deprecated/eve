@@ -284,7 +284,9 @@ What to Test was set and whether the tester has accepted their invite. Hard cap 
   same job.
 - A `check` whose app, uploaded tree and test groups match a **non-terminal** check from another
   checkout joins it instead of running twice (§21.3 step 2); the same checkout resubmitting means
-  to run again. Other verbs never join, and a resubmit after a job ended always starts a new one.
+  to run again. Other verbs never join. A resubmit after a job ended always starts a new one; a
+  `check` identical to one that passed for another checkout in the last 24 h then ends at once,
+  with `reused: <job id>` (§21.3 step 5).
   (Before 2026-11-28 this was meant to apply to every verb, but the CLI always sends a key, so it
   never ran.)
 
@@ -1260,10 +1262,10 @@ stdin and Doppler's stdout is discarded. Apple serves a key's `.p8` exactly once
 writes it to a 0600 `O_EXCL` file in `$XDG_RUNTIME_DIR` (or the temp directory); eve deletes it
 once every config has the key, and otherwise names it in the error.
 
-## 21. Build and test scheduling (2026-11-28; steps 1–2 built, the rest proposed)
+## 21. Build and test scheduling (2026-11-28; steps 1–2 and reuse built, the rest proposed)
 
-**Status:** steps 1 and 2 are built (test groups; workspaces, supersede and joining). Steps 3–6
-are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
+**Status:** steps 1 and 2 are built (test groups; workspaces, supersede and joining), and so is
+step 5's exact reuse (2026-12-26). Steps 3, 4 and 6 are proposals. v1 was reviewed by Gemini 4 Neon and Fable 5.2 (§21.7); v2 took their findings and
 the user's decisions (§21.6). It changes §5.4 (idempotency), §5.6 (one job at a time, later) and
 §6.5 (`check`).
 
@@ -1391,7 +1393,7 @@ boot). Requirements if it goes ahead:
 - One test lane only: a second UI-testing Simulator beside a build is not worth the memory risk,
   and with step 1 there should be little queue left.
 
-**Step 5: reuse and information for agents.**
+**Step 5: reuse and information for agents (built).**
 
 - *Fingerprint.* Tree hash + Xcode build + Simulator runtime + a digest of the server's config
   and secret values for the app + eve version + test plan. The source sha alone leaves out
@@ -1400,6 +1402,23 @@ boot). Requirements if it goes ahead:
   succeeded in the last 24 h ends straight away with `reused: <job id>`, and the result says the
   tests were not rerun. The same setting and flags as step 2 decide (on by default);
   same-workspace resubmits are reruns.
+- *As built* (`pipeline/reuse.go`). The server decides while it creates the job, which then ends
+  without ever waiting in the queue, so no input can change in between. Inputs are the uploaded
+  tree and requested test groups, eve's version, all of server.yml, the app's secret values, the
+  selected Xcode's path and build, and the Simulator runtime's build and device type. They are
+  read before the run, again after it (a change meanwhile means the pass is not remembered), and
+  again at the submit. Anything unreadable, or an eve build without a revision, means no reuse.
+- *Whole check* means that tests ran in every requested group and none failed. A build-only check
+  is never reused. An identical check that does not pass, for any reason, drops the earlier pass.
+- *Same workspace* means any workspace that has already submitted this tree and selection, not
+  only the one whose run passed; so an agent that got a reused result can simply submit again.
+- *Kept in memory only.* No schema change, and no digest of a secret on disk (they are keyed with
+  a random per-process key). A server restart forgets every pass; an eve update is one anyway.
+  The 24 h count from the original run's end, by wall and monotonic clock both, and a reused
+  result is never itself reused. The original's test log must still exist.
+- *Result.* A new job, `succeeded`, with `reused` and a `reused` note, and without `tests`, so an
+  older client shows the note and no counts. No API level bump: neither side needs the other's.
+- *Not covered:* what `pre` commands fetch, and tools on server.yml's `path` changed in place.
 - *Recent runs from other workspaces: cut* (§21.6, decision 2). Only an exact fingerprint
   match is ever reused.
 
@@ -1422,8 +1441,8 @@ DerivedData and rebuild once before reporting.
 
 ### 21.5 Order of work
 
-Steps 1 and 2 are done. Next: step 3 behind the spike. Steps 4–6 only if the numbers after steps
-1–3 still call for them.
+Steps 1 and 2 and step 5's exact reuse are done. Next: step 3 behind the spike. Steps 4 and 6 only
+if the numbers after steps 1–3 still call for them.
 
 ### 21.6 Decisions (user, 2026-11-28)
 

@@ -106,6 +106,9 @@ func FormatJobs(jobs []api.Result) string {
 		if r.Failure != nil {
 			state += " (" + r.Failure.Class + ")"
 		}
+		if r.Reused != "" {
+			state += " (tests not rerun; reused " + r.Reused + ")"
+		}
 		fmt.Fprintf(&b, "%-22s %-10s %-11s %-12s %s\n", r.ID, r.Verb, r.App, build, state)
 	}
 	return b.String()

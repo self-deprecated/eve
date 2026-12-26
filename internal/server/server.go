@@ -7,8 +7,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,6 +55,9 @@ type Server struct {
 	ErrorLines func(log []byte, max int) []string
 	// MaxUpload caps a source upload (compressed).
 	MaxUpload int64
+	// Reusable finds a finished check that can stand in for one submitted from workspace
+	// (docs/design.md §21.3 step 5).
+	Reusable func(ctx context.Context, req api.JobRequest, workspace string) (store.Job, bool)
 	// Bridge runs the travel bridge to the phone (eve bridge); nil when unavailable.
 	Bridge Bridge
 	// Stopping, when closed, ends event streams: they would otherwise hold up a graceful
@@ -220,10 +220,19 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	if req.Source.Workspace != "" {
 		workspace = ti.Name + "/" + req.Source.Workspace
 	}
+	var passed store.Job
+	reuse := false
+	if s.Reusable != nil && req.Verb == api.VerbCheck {
+		passed, reuse = s.Reusable(r.Context(), req, workspace)
+	}
+	fp := fingerprint(req)
+	if reuse {
+		fp = "" // about to end: a checkout that wants a run must not join it
+	}
 	j, existing, err := s.Store.CreateJob(r.Context(), store.Job{
 		App: req.App, Verb: req.Verb, SourceSHA: req.Source.SHA256, IdempotencyKey: req.IdempotencyKey,
 		Request: req, TokenName: ti.Name, Requester: r.Header.Get("Tailscale-User-Login"),
-		Workspace: workspace, Fingerprint: fingerprint(req),
+		Workspace: workspace, Fingerprint: fp,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store", err.Error())
@@ -245,7 +254,16 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if !existing {
+	if !existing && reuse {
+		// If the worker took the job first, it simply runs.
+		switch done, err := s.Queue.Reuse(r.Context(), j.ID, passed); {
+		case err == nil:
+			created.State, created.Reused = done.State, passed.ID
+		case !errors.Is(err, store.ErrStateChanged):
+			s.Log.Error("reuse", "job", j.ID, "of", passed.ID, "err", err)
+		}
+	}
+	if !existing && created.Reused == "" {
 		s.Queue.Kick()
 	}
 	status := http.StatusCreated
@@ -259,14 +277,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 // again: the same app, uploaded tree and test groups (docs/design.md §21). Empty means never
 // join: other verbs, in-place path builds, and --no-reuse.
 func fingerprint(req api.JobRequest) string {
-	if req.Verb != api.VerbCheck || req.Source.SHA256 == "" || req.Options.NoReuse {
+	if req.Options.NoReuse {
 		return ""
 	}
-	groups := slices.Clone(req.Options.Tests)
-	slices.Sort(groups)
-	groups = slices.Compact(groups)
-	sum := sha256.Sum256([]byte(strings.Join([]string{req.App, string(req.Verb), req.Source.SHA256, strings.Join(groups, ",")}, "\x00")))
-	return hex.EncodeToString(sum[:])
+	return store.CheckFingerprint(req)
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
