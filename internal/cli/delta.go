@@ -7,46 +7,62 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/client"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/sizeguard"
 	"github.com/self-deprecated/eve/internal/source"
 )
 
-// lastUpload is where this checkout's last accepted upload is recorded, and whether the server can
-// rebuild an archive from a delta against it.
+// lastUpload is what is known of this checkout's last accepted upload.
 type lastUpload struct {
-	path   string
-	deltas bool
+	path string // of the manifest
+	base source.Manifest
+	send bool // whether to try a delta against base
 }
 
-// manifestPath is per server and workspace: a server has its own uploads.
-func manifestPath(server, workspace string) string {
+// deltaRest is how long a checkout sends whole archives after a delta that failed for a reason
+// that would recur.
+const deltaRest = 24 * time.Hour
+
+// loadLastUpload reads the manifest, of which there is one per server and workspace: a server has
+// its own uploads.
+func loadLastUpload(server, workspace string, v api.VersionInfo) *lastUpload {
 	sum := sha256.Sum256([]byte(server + "\x00" + workspace))
-	return filepath.Join(config.StateDir(), "uploads", hex.EncodeToString(sum[:16])+".manifest")
+	l := &lastUpload{path: filepath.Join(config.StateDir(), "uploads", hex.EncodeToString(sum[:16])+".manifest")}
+	base, err := source.LoadManifest(l.path)
+	if err != nil {
+		return l
+	}
+	if rest := time.Until(base.Refused.Add(deltaRest)); rest <= 0 || rest > deltaRest { // over, or the clock was set back
+		base.Refused = time.Time{}
+	}
+	l.base = base
+	// On the build Mac itself there is no network to spare.
+	l.send = base.Refused.IsZero() && server != client.LocalServer && v.DeltaFormat != "" && v.DeltaFormat == source.DeltaFormat()
+	return l
 }
 
 // sendDelta uploads only what changed since the last upload. It reports whether the server now has
 // the archive; when it doesn't, for whatever reason, the caller sends it whole, and any error that
-// matters comes up again there.
-func (l lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, root string, info source.PackInfo) bool {
-	if !l.deltas {
+// matters comes up again there. Before that it has sent at most deltaBudget.
+func (l *lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, root string, info source.PackInfo) bool {
+	if !l.send || l.base.SHA256 == info.SHA256 {
 		return false
 	}
-	base, err := source.LoadManifest(l.path)
-	if err != nil || base.SHA256 == info.SHA256 {
-		return false
-	}
+	base, budget := l.base, deltaBudget(info.Bytes)
 	tmp, err := os.CreateTemp("", "eve-delta-*.tar.zst")
 	if err != nil {
 		return false
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	defer func() { _ = tmp.Close() }()
-	if err := source.PackDelta(root, base.Entries, info.Entries, tmp, maxDelta(info.Bytes)); err != nil {
+	if err := source.PackDelta(root, base.Entries, info.Entries, tmp, budget); err != nil {
 		return false // not worth it, or a file changed since it was packed
 	}
 	size, err := tmp.Seek(0, io.SeekEnd)
@@ -56,13 +72,18 @@ func (l lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, r
 	if !env.JSON {
 		_, _ = fmt.Fprintf(env.Err, "uploading %s of changes (%d files, %s in all)\n", sizeguard.FormatBytes(size), info.Stats.Files, sizeguard.FormatBytes(info.Bytes))
 	}
-	for range 2 {
-		err := c.PostDelta(ctx, info.SHA256, base.SHA256, io.NewSectionReader(tmp, 0, size), size)
+	for tries := int64(1); tries <= 2 && tries*size <= budget; tries++ {
+		err := postDelta(ctx, c, info.SHA256, base.SHA256, tmp, size)
 		if err == nil {
 			return true
 		}
 		var refused *client.APIError
 		if errors.As(err, &refused) {
+			if refused.Status != http.StatusNotFound && refused.Status != http.StatusServiceUnavailable {
+				// Saved at once, in case the whole upload doesn't get through.
+				l.base.Refused = time.Now()
+				_ = l.base.Save(l.path)
+			}
 			return false
 		}
 		if ctx.Err() == nil {
@@ -75,10 +96,19 @@ func (l lastUpload) sendDelta(ctx context.Context, env *Env, c *client.Client, r
 			return have
 		}
 	}
+	// Recorded only once the whole archive got through: then the link was not to blame.
+	l.base.Refused = time.Now()
 	return false
 }
 
-// maxDelta is the largest delta worth sending instead of an archive of size full. Rebuilding costs
-// the server the same whatever the delta's size (0.8 s for a 47 MB archive, 1.7 s for a 32 MB one of
-// 20,000 text files), so at half the size a delta still wins on links up to roughly 75-230 Mbit/s.
-func maxDelta(full int64) int64 { return full / 2 }
+// postDelta allows for a link of 64 kbit/s and two minutes of rebuilding.
+func postDelta(ctx context.Context, c *client.Client, sha, base string, delta io.ReaderAt, size int64) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(size/8000)*time.Second)
+	defer cancel()
+	return c.PostDelta(ctx, sha, base, io.NewSectionReader(delta, 0, size), size)
+}
+
+// deltaBudget is how many bytes of deltas may be sent, all attempts together, in place of an
+// archive of size full: what a submit can cost more than a whole upload. Larger deltas save little
+// anyway, as rebuilding takes the server as long for a large delta as for a small one.
+func deltaBudget(full int64) int64 { return min(full/8, source.MaxDeltaBytes) }

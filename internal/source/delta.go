@@ -2,14 +2,63 @@ package source
 
 import (
 	"archive/tar"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 )
 
 // removedKey is the PAX record on a delta entry that stands for a path the new tree lacks.
 const removedKey = "EVE.removed"
+
+// DeltaFormat names what client and server must have in common for deltas to work: the layout of a
+// delta (the number, to be raised when that changes) and the exact bytes archiveWriter produces,
+// for which it hashes a sample archive. Builds that compress differently thus never try a delta.
+var DeltaFormat = sync.OnceValue(func() string {
+	h := sha256.New()
+	aw, err := newArchiveWriter(h)
+	if err != nil {
+		return ""
+	}
+	// Text with repeats near and far, then noise: every kind of block the compressor writes.
+	x := uint32(1)
+	next := func() uint32 {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		return x
+	}
+	var text, noise []byte
+	for i := range 20_000 {
+		text = fmt.Appendf(text, "let v%d = make(%d)\n", next()%500, i%977)
+	}
+	for range 150_000 {
+		noise = append(noise, byte(next()))
+	}
+	for _, f := range []struct {
+		rel  string
+		data []byte
+	}{{"a.swift", text}, {"b.png", noise}, {"c/" + strings.Repeat("é", 80), text[:1000]}} {
+		e := Entry{Rel: f.rel, Mode: 0o644, Size: int64(len(f.data))}
+		if err := aw.WriteHeader(e.header()); err != nil {
+			return ""
+		}
+		if _, err := aw.Write(f.data); err != nil {
+			return ""
+		}
+	}
+	if err := errors.Join(aw.WriteHeader(Entry{Rel: "d", Mode: 0o777, Link: "a.swift"}.header()), aw.Close()); err != nil {
+		return ""
+	}
+	return "1-" + hex.EncodeToString(h.Sum(nil)[:8])
+})
+
+// MaxDeltaBytes is the largest delta a server accepts: what many clients can have it hold at once
+// stays small.
+const MaxDeltaBytes = 64 << 20
 
 // PackDelta writes to w what turns an archive holding base into the one holding next, the tree at
 // root as Pack just read it: an archive of the entries that are new or differ, and a marker for
@@ -168,13 +217,16 @@ type entryStream struct {
 	max   int
 	n     int
 	names int         // bytes of paths and symlink targets so far
+	links int         // bytes of symlink targets so far
 	hdr   *tar.Header // the current entry; nil at the end
 }
 
 // maxNames caps the paths and symlink targets of one archive, which the checks keep in memory:
-// room for 200,000 entries of 300 bytes. maxName is macOS's PATH_MAX.
+// room for 200,000 entries of 300 bytes. maxLinks caps the targets alone, each of which takes
+// work to resolve. maxName is macOS's PATH_MAX.
 const (
 	maxNames = 64 << 20
+	maxLinks = 4 << 20
 	maxName  = 1024
 )
 
@@ -195,10 +247,11 @@ func (s *entryStream) next() error {
 	}
 	s.n++
 	s.names += len(hdr.Name) + len(hdr.Linkname)
+	s.links += len(hdr.Linkname)
 	switch {
 	case s.n > s.max:
 		return refuse(ErrLimit, "", fmt.Sprintf("more than %d entries", s.max))
-	case len(hdr.Name) > maxName || len(hdr.Linkname) > maxName || s.names > maxNames:
+	case len(hdr.Name) > maxName || len(hdr.Linkname) > maxName || s.names > maxNames || s.links > maxLinks:
 		return refuse(ErrLimit, "", "paths too long")
 	case hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeSymlink:
 		return refuse(ErrUnsafePath, hdr.Name, fmt.Sprintf("unsupported entry type %q", hdr.Typeflag))

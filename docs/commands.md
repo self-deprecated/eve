@@ -23,7 +23,7 @@ Every command takes `--json`.
 
 `submit` uploads the whole tree the first time and only what changed after that ("uploading 5 KB
 of changes"). When it can't (the server is older, or removed the previous upload after 7 days
-unused), it sends the whole tree again by itself. Deleting `~/.local/state/eve/uploads/` is always
+unused), or when over an eighth of the upload changed, it sends the whole tree again by itself. Deleting `~/.local/state/eve/uploads/` is always
 safe.
 
 An upload that breaks off or gets stuck is sent again by itself, up to three times; stderr says

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +34,7 @@ func (neverRun) Watch(*queue.JobCtx) error { return nil }
 type deltaRig struct {
 	t       *testing.T
 	root    string // the checkout
+	rand    uint32
 	store   *store.Store
 	sources source.Store
 	client  *client.Client
@@ -63,7 +66,7 @@ func newDeltaRig(t *testing.T) *deltaRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rig := &deltaRig{t: t, root: t.TempDir(), store: st, sources: source.Store{Dir: filepath.Join(data, "sources")}}
+	rig := &deltaRig{t: t, rand: 1, root: t.TempDir(), store: st, sources: source.Store{Dir: filepath.Join(data, "sources")}}
 	h := (&server.Server{
 		Config:  &config.Server{DataDir: data, Apps: map[string]config.App{"lab": {BundleID: "x.lab"}}},
 		Store:   st,
@@ -93,14 +96,7 @@ func newDeltaRig(t *testing.T) *deltaRig {
 	rig.client = client.New(srv.URL, tok)
 
 	rig.write("eve.yml", "app: lab\nproject: {xcodeproj: Lab.xcodeproj, scheme: Lab}\n")
-	noise := make([]byte, 0, 100_000)
-	for x := uint32(1); len(noise) < cap(noise); { // incompressible, so that a delta is worthwhile
-		x ^= x << 13
-		x ^= x >> 17
-		x ^= x << 5
-		noise = append(noise, byte(x))
-	}
-	rig.write("Assets/icon.png", string(noise))
+	rig.write("Assets/icon.png", rig.noise(100_000)) // incompressible, so that a delta is worthwhile
 	rig.write("Sources/App.swift", "import SwiftUI\n")
 	rig.write("Sources/Old.swift", "old\n")
 	t.Setenv("EVE_STATE_DIR", t.TempDir())
@@ -127,30 +123,7 @@ func (r *deltaRig) submit() string {
 	r.mu.Lock()
 	r.sent, r.size = nil, 0
 	r.mu.Unlock()
-	cmd, env := Root("test")
-	var out bytes.Buffer
-	env.Out, env.Err = &out, io.Discard
-	env.NewClient = func() (*client.Client, error) { return r.client, nil }
-	cmd.SetArgs([]string{"submit", "check", "--json"})
-	if err := cmd.Execute(); err != nil {
-		r.t.Fatal(err)
-	}
-	var created api.JobCreated
-	if err := json.Unmarshal(out.Bytes(), &created); err != nil {
-		r.t.Fatal(err)
-	}
-	job, err := r.store.Get(r.t.Context(), created.ID)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	list, err := source.List(r.root, nil)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	info, err := source.Pack(r.root, list.Files, io.Discard)
-	if err != nil {
-		r.t.Fatal(err)
-	}
+	job, info := r.job(), r.pack()
 	if job.SourceSHA != info.SHA256 || !r.sources.Has(info.SHA256) {
 		r.t.Fatalf("the job builds %s, the tree is %s", job.SourceSHA, info.SHA256)
 	}
@@ -212,6 +185,7 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 	for name, c := range map[string]struct {
 		before func(t *testing.T, r *deltaRig)
 		want   string
+		next   string // for the edit after that, with the server back to normal
 	}{
 		"a server without deltas": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
@@ -221,26 +195,26 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"version": "0.1.0", "api": api.APILevel})
 				return true
 			}
-		}, "PUT"},
+		}, "PUT", "delta"},
 		"a server with another delta format": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
 				if req.URL.Path != "/v1/version" {
 					return false
 				}
-				_ = json.NewEncoder(w).Encode(api.VersionInfo{API: api.APILevel, SourceDelta: api.SourceDelta + 1})
+				_ = json.NewEncoder(w).Encode(api.VersionInfo{API: api.APILevel, DeltaFormat: "1-0123456789abcdef"})
 				return true
 			}
-		}, "PUT"},
+		}, "PUT", "delta"},
 		"no manifest": {func(t *testing.T, r *deltaRig) {
 			if err := os.Remove(r.manifest()); err != nil {
 				t.Fatal(err)
 			}
-		}, "PUT"},
+		}, "PUT", "delta"},
 		"a corrupt manifest": {func(t *testing.T, r *deltaRig) {
 			if err := os.Truncate(r.manifest(), 100); err != nil {
 				t.Fatal(err)
 			}
-		}, "PUT"},
+		}, "PUT", "delta"},
 		"a manifest that is wrong about the base": {func(t *testing.T, r *deltaRig) {
 			m, err := source.LoadManifest(r.manifest())
 			if err != nil {
@@ -258,12 +232,12 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 			if err := m.Save(r.manifest()); err != nil {
 				t.Fatal(err)
 			}
-		}, "delta! PUT"},
+		}, "delta! PUT", "PUT"},
 		"the base was pruned": {func(t *testing.T, r *deltaRig) {
 			if _, err := r.sources.Prune(-time.Hour); err != nil {
 				t.Fatal(err)
 			}
-		}, "delta! PUT"},
+		}, "delta! PUT", "delta"},
 		"the base was pruned while the delta was arriving": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
 				if isDelta(req) {
@@ -271,7 +245,15 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 				}
 				return false
 			}
-		}, "delta! PUT"},
+		}, "delta! PUT", "delta"},
+		"the server is too busy": {func(t *testing.T, r *deltaRig) {
+			r.intercept = func(w http.ResponseWriter, req *http.Request) bool {
+				if isDelta(req) {
+					http.Error(w, "busy", http.StatusServiceUnavailable)
+				}
+				return isDelta(req)
+			}
+		}, "PUT", "delta"},
 		"the stored base is damaged": {func(t *testing.T, r *deltaRig) {
 			m, err := source.LoadManifest(r.manifest())
 			if err != nil {
@@ -280,7 +262,7 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 			if err := os.Truncate(r.sources.Path(m.SHA256), 50_000); err != nil {
 				t.Fatal(err)
 			}
-		}, "delta! PUT"},
+		}, "delta! PUT", "PUT"},
 		"the connection drops during every delta": {func(t *testing.T, r *deltaRig) {
 			r.intercept = func(_ http.ResponseWriter, req *http.Request) bool {
 				if isDelta(req) {
@@ -288,7 +270,7 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 				}
 				return false
 			}
-		}, "PUT"},
+		}, "PUT", "PUT"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newDeltaRig(t)
@@ -296,12 +278,38 @@ func TestSubmitFallsBackToAWholeUpload(t *testing.T) {
 			c.before(t, r)
 			r.write("Sources/App.swift", "import SwiftUI // edited\n")
 			r.want(r.submit(), c.want)
-			// Whatever happened, the next edit is a delta again if the server can.
 			r.intercept = nil
 			r.write("Sources/App.swift", "import SwiftUI // edited again\n")
-			r.want(r.submit(), "delta")
+			r.want(r.submit(), c.next)
 		})
 	}
+}
+
+// A delta refused for a reason that would recur isn't tried again for a day, however many uploads
+// come between.
+func TestRefusedDeltasRest(t *testing.T) {
+	r := newDeltaRig(t)
+	r.want(r.submit(), "PUT")
+	m, err := source.LoadManifest(r.manifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(r.sources.Path(m.SHA256), 50_000); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"delta! PUT", "PUT", "PUT"} {
+		r.write("Sources/App.swift", fmt.Sprintf("edit %d\n", i))
+		r.want(r.submit(), want)
+	}
+	if m, err = source.LoadManifest(r.manifest()); err != nil {
+		t.Fatal(err)
+	}
+	m.Refused = m.Refused.Add(-deltaRest)
+	if err := m.Save(r.manifest()); err != nil {
+		t.Fatal(err)
+	}
+	r.write("Sources/App.swift", "a day later\n")
+	r.want(r.submit(), "delta")
 }
 
 type onRead struct {
@@ -310,6 +318,236 @@ type onRead struct {
 }
 
 func (o *onRead) Read(p []byte) (int, error) { o.do(); return o.ReadCloser.Read(p) }
+
+func TestNoDeltaOnTheBuildMac(t *testing.T) {
+	t.Setenv("EVE_STATE_DIR", t.TempDir())
+	v := api.VersionInfo{DeltaFormat: source.DeltaFormat()}
+	for server, want := range map[string]bool{"https://eve.example.ts.net": true, client.LocalServer: false} {
+		l := loadLastUpload(server, "w", v)
+		if l.send {
+			t.Errorf("%s: a delta without a manifest", server)
+		}
+		if err := (source.Manifest{SHA256: strings.Repeat("a", 64)}).Save(l.path); err != nil {
+			t.Fatal(err)
+		}
+		if got := loadLastUpload(server, "w", v).send; got != want {
+			t.Errorf("%s: deltas %v, want %v", server, got, want)
+		}
+	}
+}
+
+// Deltas that fail cost at most an eighth of the archive in all.
+func TestFailedDeltasStayWithinTheBudget(t *testing.T) {
+	for name, c := range map[string]struct{ size, posts int }{
+		"small enough to try twice": {3000, 2},
+		"tried once":                {9000, 1},
+		"too large":                 {20_000, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDeltaRig(t)
+			r.want(r.submit(), "PUT")
+			full, posts, sent := r.size, 0, int64(0)
+			r.intercept = func(_ http.ResponseWriter, req *http.Request) bool {
+				if !strings.HasSuffix(req.URL.Path, "/delta") {
+					return false
+				}
+				posts++
+				n, _ := io.Copy(io.Discard, req.Body)
+				sent += n
+				panic(http.ErrAbortHandler)
+			}
+			r.write("Assets/new.png", r.noise(c.size))
+			r.want(r.submit(), "PUT")
+			if posts != c.posts || sent > full/7 { // of the new archive, which is a little larger
+				t.Errorf("%d deltas, %d bytes for an archive of %d; want %d deltas", posts, sent, full, c.posts)
+			}
+		})
+	}
+}
+
+// Whatever the manifest says, the job builds the tree that is there: submit checks that.
+func TestNoManifestLeadsToTheWrongTree(t *testing.T) {
+	r := newDeltaRig(t)
+	r.want(r.submit(), "PUT")
+	path := r.manifest()
+	read := func() []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	older := read()
+	r.write("Sources/App.swift", "two\n")
+	r.want(r.submit(), "delta")
+	current := read()
+
+	// Another checkout's manifest, for a tree the server also has.
+	state, home := os.Getenv("EVE_STATE_DIR"), r.root
+	t.Setenv("EVE_STATE_DIR", t.TempDir())
+	r.root = t.TempDir()
+	r.write("eve.yml", "app: lab\nproject: {xcodeproj: Lab.xcodeproj, scheme: Lab}\n")
+	r.write("Sources/App.swift", "another checkout\n")
+	r.write("Sources/Extra.swift", "extra\n")
+	t.Chdir(r.root)
+	r.want(r.submit(), "PUT")
+	path = r.manifest()
+	others := read()
+	t.Setenv("EVE_STATE_DIR", state)
+	r.root = home
+	t.Chdir(home)
+	path = r.manifest()
+
+	edit := func(change func(m *source.Manifest)) []byte {
+		t.Helper()
+		if err := os.WriteFile(path, current, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m, err := source.LoadManifest(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(&m)
+		if err := m.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		return read()
+	}
+	cases := map[string][]byte{
+		"older": older, "another checkout's": others, "empty": nil,
+		"no entries": edit(func(m *source.Manifest) { m.Entries = nil }),
+		"out of order": edit(func(m *source.Manifest) {
+			m.Entries[0], m.Entries[len(m.Entries)-1] = m.Entries[len(m.Entries)-1], m.Entries[0]
+		}),
+		"an entry twice":     edit(func(m *source.Manifest) { m.Entries = append(m.Entries[:1:1], m.Entries...) }),
+		"another's entries":  nil, // below
+		"content it had not": edit(func(m *source.Manifest) { m.Entries[len(m.Entries)-1].SHA256[0] ^= 1 }),
+	}
+	if err := os.WriteFile(path, others, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := source.LoadManifest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases["another's entries"] = edit(func(m *source.Manifest) { m.Entries = foreign.Entries })
+	for i := 1; i < 8; i += 2 {
+		cases[fmt.Sprintf("cut to %d/8", i)] = current[:len(current)*i/8]
+		flipped := bytes.Clone(current)
+		flipped[len(flipped)*i/8] ^= 0x10
+		cases[fmt.Sprintf("a bit flipped at %d/8", i)] = flipped
+	}
+	n := 0
+	for name, b := range cases {
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		r.write("Sources/App.swift", fmt.Sprintf("edit %d\n", n))
+		t.Logf("%s: %s", name, r.submit())
+	}
+}
+
+func TestAFileChangingDuringSubmit(t *testing.T) {
+	r := newDeltaRig(t)
+	r.want(r.submit(), "PUT")
+	r.write("Sources/App.swift", "packed\n")
+	packed := ""
+	r.intercept = func(_ http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodHead && packed == "" { // sent between packing the tree and the delta
+			packed = strings.TrimPrefix(req.URL.Path, "/v1/sources/")
+			r.write("Sources/App.swift", "PACKED\n")
+		}
+		return false
+	}
+	r.sent = nil
+	sha := r.run()
+	r.want(strings.Join(r.sent, " "), "PUT") // no delta could give the tree that was packed
+	if sha != packed || !r.sources.Has(sha) {
+		t.Fatalf("the job builds %s, packed was %s", sha, packed)
+	}
+	f, err := r.sources.Open(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	dest := filepath.Join(t.TempDir(), "x")
+	if err := source.Extract(f, dest, source.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dest, "Sources", "App.swift")); err != nil || string(b) != "packed\n" {
+		t.Errorf("built from %q, %v", b, err)
+	}
+}
+
+func TestSubmitsSideBySideInOneCheckout(t *testing.T) {
+	r := newDeltaRig(t)
+	r.want(r.submit(), "PUT")
+	for round := range 5 {
+		r.write("Sources/App.swift", fmt.Sprintf("round %d\n", round))
+		want := r.pack().SHA256
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				if sha := r.run(); sha != want {
+					t.Errorf("round %d: a job builds %s, the tree is %s", round, sha, want)
+				}
+			})
+		}
+		wg.Wait()
+		if m, err := source.LoadManifest(r.manifest()); err != nil || m.SHA256 != want {
+			t.Fatalf("round %d: the manifest is for %s, %v", round, m.SHA256, err)
+		}
+	}
+}
+
+// run runs `eve submit check` and returns the digest the job builds.
+func (r *deltaRig) run() string { return r.job().SourceSHA }
+
+func (r *deltaRig) job() store.Job {
+	cmd, env := Root("test")
+	var out bytes.Buffer
+	env.Out, env.Err = &out, io.Discard
+	env.NewClient = func() (*client.Client, error) { return r.client, nil }
+	cmd.SetArgs([]string{"submit", "check", "--json"})
+	var created api.JobCreated
+	if err := errors.Join(cmd.Execute(), json.Unmarshal(out.Bytes(), &created)); err != nil {
+		r.t.Error(err)
+		return store.Job{}
+	}
+	job, err := r.store.Get(r.t.Context(), created.ID)
+	if err != nil {
+		r.t.Error(err)
+	}
+	return job
+}
+
+// pack packs the checkout as it is now.
+func (r *deltaRig) pack() source.PackInfo {
+	r.t.Helper()
+	list, err := source.List(r.root, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	info, err := source.Pack(r.root, list.Files, io.Discard)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return info
+}
+
+// noise is n incompressible bytes, different each time.
+func (r *deltaRig) noise(n int) string {
+	b := make([]byte, n)
+	for i := range b {
+		r.rand ^= r.rand << 13
+		r.rand ^= r.rand >> 17
+		r.rand ^= r.rand << 5
+		b[i] = byte(r.rand)
+	}
+	return string(b)
+}
 
 func TestSubmitRetriesADroppedDelta(t *testing.T) {
 	r := newDeltaRig(t)

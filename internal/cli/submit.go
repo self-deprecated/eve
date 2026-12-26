@@ -131,7 +131,7 @@ func runSubmit(ctx context.Context, env *Env, f submitFlags, args []string) erro
 	if f.path != "" {
 		req.Source = api.JobSource{Path: root}
 	} else {
-		last := lastUpload{path: manifestPath(c.BaseURL, workspace), deltas: server.SourceDelta == api.SourceDelta}
+		last := loadLastUpload(c.BaseURL, workspace, server)
 		src, err := upload(ctx, env, c, root, repo, req.App, f.acceptSource, last)
 		if err != nil {
 			return err
@@ -236,7 +236,7 @@ func checkVerb(ctx context.Context, c *client.Client, app string, verb api.Verb)
 }
 
 // upload lists, size-checks, packs and uploads the tree; it returns the job's source.
-func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string, last lastUpload) (api.JobSource, error) {
+func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *config.Repo, app, accept string, last *lastUpload) (api.JobSource, error) {
 	list, err := source.List(root, repo.Ignore)
 	if err != nil {
 		return api.JobSource{}, err
@@ -282,7 +282,7 @@ func upload(ctx context.Context, env *Env, c *client.Client, root string, repo *
 			return api.JobSource{}, err
 		}
 	}
-	if err := (source.Manifest{SHA256: info.SHA256, Entries: info.Entries}).Save(last.path); err != nil {
+	if err := (source.Manifest{SHA256: info.SHA256, Entries: info.Entries, Refused: last.base.Refused}).Save(last.path); err != nil {
 		_, _ = fmt.Fprintln(env.Err, "eve: could not record this upload, so the next one will be a full one:", err)
 	}
 	src := api.JobSource{SHA256: info.SHA256, Stats: info.Stats, AcceptedSize: accept}

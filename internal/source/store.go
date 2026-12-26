@@ -17,6 +17,8 @@ import (
 // (docs/design.md §4.3: sources/<sha256>.tar.zst).
 type Store struct {
 	Dir string
+	// Free returns the bytes free on dir's disk, if known. Nil: Rebuild doesn't check.
+	Free func(dir string) (uint64, bool)
 }
 
 // ErrBadDigest is returned for a malformed digest or an upload whose content does not match it.
@@ -68,37 +70,57 @@ func (s Store) Put(sha string, r io.Reader) error {
 	})
 }
 
-// rebuildSlots bounds how many archives are rebuilt at once: each takes a core for as long as
-// compressing the whole tree does, on a machine that is also running builds.
-var rebuildSlots = make(chan struct{}, 2)
+// Limits on rebuilding, which shares the machine with builds. Past any of them the client sends
+// the whole archive, which costs the server next to nothing.
+const (
+	rebuildMinFree = 5e9              // bytes free on disk: a small delta makes a whole new archive
+	rebuildMaxTime = 60 * time.Second // for one rebuild; a 47 MB archive takes about one second
+)
 
-// rebuildWait is how long Rebuild waits for a slot; after that a whole upload is the better way.
-var rebuildWait = 15 * time.Second // a variable so tests can lower it
+var (
+	// rebuildQueue bounds the deltas being received or waiting, each at most MaxDeltaBytes on disk.
+	rebuildQueue = make(chan struct{}, 8)
+	// rebuildSlot makes rebuilds take turns: each keeps a core busy.
+	rebuildSlot = make(chan struct{}, 1)
+	// rebuildWait is how long one waits for its turn. A variable so tests can lower it.
+	rebuildWait = 5 * time.Second
+)
 
-// ErrBusy means too many archives are being rebuilt already.
-var ErrBusy = errors.New("too many rebuilds at once")
+// ErrBusy means the server can't rebuild an archive now; the delta may be fine.
+var ErrBusy = errors.New("can't rebuild an archive now")
 
 // Rebuild stores under sha the archive that delta (see PackDelta) makes of the stored archive
 // base. Like Put it publishes nothing unless the bytes hash to sha, so the result is exactly the
-// archive a full upload would have sent. maxBytes caps it, compressed.
+// archive a full upload would have sent. maxBytes caps it, compressed. It stops when ctx ends.
 func (s Store) Rebuild(ctx context.Context, sha, base string, delta io.Reader, maxBytes int64) error {
-	// Received in full before taking a slot, so a slow upload doesn't hold one.
+	select {
+	case rebuildQueue <- struct{}{}:
+		defer func() { <-rebuildQueue }()
+	default:
+		return fmt.Errorf("%w: too many at once", ErrBusy)
+	}
+	if s.Free != nil {
+		if free, ok := s.Free(s.Dir); ok && free < rebuildMinFree {
+			return fmt.Errorf("%w: only %d MB of disk left", ErrBusy, free>>20)
+		}
+	}
+	// Received in full before its turn, so a slow upload doesn't hold up others.
 	spool, err := s.temp()
 	if err != nil {
 		return err
 	}
 	defer discard(spool)
-	if _, err := io.Copy(spool, delta); err != nil {
+	if _, err := io.Copy(&limitWriter{w: spool, left: MaxDeltaBytes}, delta); err != nil {
 		return err
 	}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	select {
-	case rebuildSlots <- struct{}{}:
-		defer func() { <-rebuildSlots }()
+	case rebuildSlot <- struct{}{}:
+		defer func() { <-rebuildSlot }()
 	case <-time.After(rebuildWait):
-		return ErrBusy
+		return fmt.Errorf("%w: others are first", ErrBusy)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -110,9 +132,24 @@ func (s Store) Rebuild(ctx context.Context, sha, base string, delta io.Reader, m
 		return err
 	}
 	defer func() { _ = old.Close() }()
+	ctx, cancel := context.WithTimeoutCause(ctx, rebuildMaxTime, fmt.Errorf("%w: it takes too long", ErrBusy))
+	defer cancel()
 	return s.publish(sha, func(w io.Writer) error {
-		return applyDelta(old, spool, &limitWriter{w: w, left: maxBytes}, Limits{})
+		return applyDelta(ctxReader{ctx, old}, ctxReader{ctx, spool}, &limitWriter{w: w, left: maxBytes}, Limits{})
 	})
+}
+
+// ctxReader fails once ctx has ended.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, context.Cause(c.ctx)
+	}
+	return c.r.Read(p)
 }
 
 // publish stores what write produces under sha, if that is its digest.

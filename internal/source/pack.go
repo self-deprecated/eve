@@ -47,8 +47,8 @@ func (e Entry) header() *tar.Header {
 	return hdr
 }
 
-// archiveWriter writes a zstd-compressed tar. Its settings decide every archive's digest: when
-// changing them (or when TestPackGolden fails after an upgrade), bump api.SourceDelta.
+// archiveWriter writes a zstd-compressed tar. Its settings, and the versions of the packages it
+// uses, decide every archive's digest; DeltaFormat reflects any change to them.
 type archiveWriter struct {
 	*tar.Writer
 	zw *zstd.Encoder
