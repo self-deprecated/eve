@@ -66,7 +66,7 @@ func assemble(cfg *config.Server, version string, log *slog.Logger, runner run.R
 		return nil, fmt.Errorf("loading the App Store Connect key: %w", err)
 	}
 	sys := &System{
-		Config: cfg, Store: st, Sources: source.Store{Dir: filepath.Join(cfg.DataDir, "sources")}, ASC: ascClient,
+		Config: cfg, Store: st, Sources: source.Store{Dir: filepath.Join(cfg.DataDir, "sources"), Free: syscallStatfs{}.free}, ASC: ascClient,
 		Reuse: pipeline.NewReuse(cfg, st, runner, version), Log: log,
 	}
 

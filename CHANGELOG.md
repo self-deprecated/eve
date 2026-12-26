@@ -65,6 +65,11 @@
   all-skipped checks are never reused, and an identical check that fails drops the earlier pass.
 - Submitting again from the same checkout still reruns, and so does `--no-reuse`
   (`check.reuse: false` in eve.yml). A server restart forgets earlier passes. Older clients and
+### Uploads send only what changed
+- After a checkout's first upload, `eve submit` sends the files that changed instead of the whole
+  tree: a one-line edit in a 3,200-file, 75 MB repository is 6 KB instead of 47 MB. The server
+  rebuilds the archive and checks it is byte for byte the one a full upload would have sent;
+  whenever that isn't possible, the client sends everything, as before. Old clients and old
   servers keep working.
 
 ### Jobs side by side; the phone one at a time

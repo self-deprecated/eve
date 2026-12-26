@@ -84,38 +84,54 @@ func Extract(r io.Reader, dest string, lim Limits) error {
 	if err := prepareDest(dest); err != nil {
 		return err
 	}
+	ar, err := newArchiveReader(r, lim)
+	if err != nil {
+		return err
+	}
+	defer ar.zr.Close()
+
+	x := extractor{dest: dest, lim: lim, links: map[string]string{}}
+	for {
+		hdr, err := ar.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return ar.explain(fmt.Errorf("extract: %w", err))
+		}
+		if err := x.entry(ar.Reader, hdr); err != nil {
+			return ar.explain(err)
+		}
+	}
+	return x.finishLinks()
+}
+
+// archiveReader reads a hostile zstd-compressed tar, capping the decompressed stream.
+type archiveReader struct {
+	*tar.Reader
+	zr  *zstd.Decoder
+	raw *capReader
+}
+
+func newArchiveReader(r io.Reader, lim Limits) (*archiveReader, error) {
 	zr, err := zstd.NewReader(r,
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderLowmem(true),
 		zstd.WithDecoderMaxWindow(64<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer zr.Close()
 	// Headers and padding cost up to ~1.5 KiB per entry beyond the file content.
 	raw := &capReader{r: zr, left: lim.MaxBytes + int64(lim.MaxEntries)*2048 + 1<<20}
-	tr := tar.NewReader(raw)
+	return &archiveReader{tar.NewReader(raw), zr, raw}, nil
+}
 
-	x := extractor{dest: dest, lim: lim, links: map[string]string{}}
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			if raw.exceeded {
-				return refuse(ErrLimit, "", "decompressed stream too large")
-			}
-			return fmt.Errorf("extract: %w", err)
-		}
-		if err := x.entry(tr, hdr); err != nil {
-			if raw.exceeded {
-				return refuse(ErrLimit, "", "decompressed stream too large")
-			}
-			return err
-		}
+// explain returns err, or that the cap was hit when that is what caused it.
+func (a *archiveReader) explain(err error) error {
+	if a.raw.exceeded {
+		return refuse(ErrLimit, "", "decompressed stream too large")
 	}
-	return x.finishLinks()
+	return err
 }
 
 func prepareDest(dest string) error {
@@ -141,56 +157,70 @@ type extractor struct {
 }
 
 func (x *extractor) entry(tr *tar.Reader, hdr *tar.Header) error {
+	name, err := x.check(hdr)
+	if err != nil || name == "" {
+		return err
+	}
+	target := filepath.Join(x.dest, filepath.FromSlash(name))
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		return mkdir(target, name)
+	case tar.TypeReg:
+		return writeFile(tr, target, name, hdr)
+	}
+	return nil // a symlink: finishLinks creates it
+}
+
+// check applies every rule that needs no filesystem and returns the entry's clean path, or ""
+// for an entry that stands for nothing.
+func (x *extractor) check(hdr *tar.Header) (string, error) {
 	if hdr.Typeflag == tar.TypeXGlobalHeader {
-		return nil
+		return "", nil
 	}
 	x.entries++
 	if x.entries > x.lim.MaxEntries {
-		return refuse(ErrLimit, hdr.Name, fmt.Sprintf("more than %d entries", x.lim.MaxEntries))
+		return "", refuse(ErrLimit, hdr.Name, fmt.Sprintf("more than %d entries", x.lim.MaxEntries))
 	}
 	name := strings.TrimPrefix(hdr.Name, "./")
 	if hdr.Typeflag == tar.TypeDir {
 		name = strings.TrimSuffix(name, "/")
 		if name == "" || name == "." {
-			return nil
+			return "", nil
 		}
 	}
 	if !validRel(name) {
-		return refuse(ErrUnsafePath, hdr.Name, "absolute or non-canonical path")
+		return "", refuse(ErrUnsafePath, hdr.Name, "absolute or non-canonical path")
 	}
 	if IsSecret(name) {
-		return refuse(ErrSecret, name, "matches a credential pattern")
+		return "", refuse(ErrSecret, name, "matches a credential pattern")
 	}
 	if p := x.symlinkParent(name); p != "" {
-		return refuse(ErrUnsafePath, name, "lies beneath symlink "+p)
+		return "", refuse(ErrUnsafePath, name, "lies beneath symlink "+p)
 	}
-	target := filepath.Join(x.dest, filepath.FromSlash(name))
 
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		return mkdir(target, name)
 	case tar.TypeReg: // tar.Reader already maps the legacy TypeRegA to TypeReg or TypeDir
 		if hdr.Size > x.lim.MaxFileBytes {
-			return refuse(ErrLimit, name, fmt.Sprintf("file is %d bytes, limit %d", hdr.Size, x.lim.MaxFileBytes))
+			return "", refuse(ErrLimit, name, fmt.Sprintf("file is %d bytes, limit %d", hdr.Size, x.lim.MaxFileBytes))
 		}
 		x.total += hdr.Size
 		if x.total > x.lim.MaxBytes {
-			return refuse(ErrLimit, name, fmt.Sprintf("total exceeds %d bytes", x.lim.MaxBytes))
+			return "", refuse(ErrLimit, name, fmt.Sprintf("total exceeds %d bytes", x.lim.MaxBytes))
 		}
-		return writeFile(tr, target, name, hdr)
 	case tar.TypeSymlink:
 		if _, dup := x.links[name]; dup {
-			return refuse(ErrUnsafePath, name, "duplicate entry")
+			return "", refuse(ErrUnsafePath, name, "duplicate entry")
 		}
 		x.links[name] = hdr.Linkname
-		return nil
 	case tar.TypeLink:
-		return refuse(ErrUnsafePath, name, "hardlinks are not accepted")
+		return "", refuse(ErrUnsafePath, name, "hardlinks are not accepted")
 	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
-		return refuse(ErrUnsafePath, name, "device or FIFO")
+		return "", refuse(ErrUnsafePath, name, "device or FIFO")
 	default:
-		return refuse(ErrUnsafePath, name, fmt.Sprintf("unsupported entry type %q", hdr.Typeflag))
+		return "", refuse(ErrUnsafePath, name, fmt.Sprintf("unsupported entry type %q", hdr.Typeflag))
 	}
+	return name, nil
 }
 
 // symlinkParent returns the first proper ancestor of rel that is a symlink entry, or "".
@@ -238,9 +268,9 @@ func writeFile(r io.Reader, target, name string, hdr *tar.Header) error {
 	return nil
 }
 
-// finishLinks creates the deferred symlinks once every file and directory exists, after checking
-// that each one resolves inside dest given all the other symlinks in the archive.
-func (x *extractor) finishLinks() error {
+// checkLinks returns the archive's symlinks, sorted, after checking that each one resolves inside
+// dest given all the others.
+func (x *extractor) checkLinks() ([]string, error) {
 	names := make([]string, 0, len(x.links))
 	for n := range x.links {
 		names = append(names, n)
@@ -248,12 +278,21 @@ func (x *extractor) finishLinks() error {
 	sort.Strings(names)
 	for _, name := range names {
 		if p := x.symlinkParent(name); p != "" {
-			return refuse(ErrUnsafePath, name, "lies beneath symlink "+p)
+			return nil, refuse(ErrUnsafePath, name, "lies beneath symlink "+p)
 		}
 		target := x.links[name]
-		if _, ok := x.resolve(splitRel(path.Dir(name)), target, 0); !ok {
-			return refuse(ErrUnsafePath, name, "symlink target "+target+" resolves outside the tree")
+		if _, ok := x.resolve(splitRel(path.Dir(name)), target, new(int)); !ok {
+			return nil, refuse(ErrUnsafePath, name, "symlink target "+target+" resolves outside the tree")
 		}
+	}
+	return names, nil
+}
+
+// finishLinks creates the deferred symlinks once every file and directory exists.
+func (x *extractor) finishLinks() error {
+	names, err := x.checkLinks()
+	if err != nil {
+		return err
 	}
 	for _, name := range names {
 		full := filepath.Join(x.dest, filepath.FromSlash(name))
@@ -270,9 +309,10 @@ func (x *extractor) finishLinks() error {
 // resolve follows target from the directory dir (path segments below dest) the way the kernel
 // would, expanding symlinks from the archive along the way. ok is false when resolution climbs
 // above dest, uses an absolute target, or loops. dest started empty, so the archive's symlinks are
-// the only ones that can be met.
-func (x *extractor) resolve(dir []string, target string, hops int) ([]string, bool) {
-	if hops > maxSymlinkHops || target == "" || path.IsAbs(target) || filepath.IsAbs(target) {
+// the only ones that can be met. hops counts every symlink followed for one entry, not the depth:
+// links that each name the previous one twice would otherwise take 2^40 steps.
+func (x *extractor) resolve(dir []string, target string, hops *int) ([]string, bool) {
+	if *hops > maxSymlinkHops || target == "" || path.IsAbs(target) || filepath.IsAbs(target) {
 		return nil, false
 	}
 	cur := append([]string(nil), dir...)
@@ -289,8 +329,9 @@ func (x *extractor) resolve(dir []string, target string, hops int) ([]string, bo
 		}
 		cur = append(cur, seg)
 		if t, ok := x.links[strings.Join(cur, "/")]; ok {
+			*hops++
 			var resolved []string
-			if resolved, ok = x.resolve(cur[:len(cur)-1], t, hops+1); !ok {
+			if resolved, ok = x.resolve(cur[:len(cur)-1], t, hops); !ok {
 				return nil, false
 			}
 			cur = resolved

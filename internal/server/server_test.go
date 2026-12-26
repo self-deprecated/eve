@@ -20,6 +20,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/queue"
+	"github.com/self-deprecated/eve/internal/source"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
@@ -44,6 +45,10 @@ func (s *memSources) Put(sha string, r io.Reader) error {
 	s.m[sha] = b
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *memSources) Rebuild(context.Context, string, string, io.Reader, int64) error {
+	return errors.New("not here")
 }
 
 type pipe struct{ run func(jc *queue.JobCtx) error }
@@ -511,5 +516,92 @@ func TestEventsStreamOpensAtOnceAndEndsOnStop(t *testing.T) {
 	close(stopping)
 	if b, err := io.ReadAll(resp.Body); err != nil || len(b) != 0 {
 		t.Fatalf("stream after stop: %q %v", b, err)
+	}
+}
+
+func TestSourceDelta(t *testing.T) {
+	f := newFixture(t, nil)
+	sources := source.Store{Dir: filepath.Join(f.dir, "sources")}
+	f.s.Sources = sources
+	post := func(sha, base, tok string, delta []byte) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", f.srv.URL+"/v1/sources/"+sha+"/delta?base="+base, bytes.NewReader(delta))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	if _, b := f.do(t, "GET", "/v1/version", f.tok, nil); !strings.Contains(string(b), `"deltaFormat": "`+source.DeltaFormat()+`"`) {
+		t.Errorf("the server doesn't say it takes deltas: %s", b)
+	}
+	root := t.TempDir()
+	pack := func(content string) (source.PackInfo, []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "a"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		info, err := source.Pack(root, []source.File{{Rel: "a"}}, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info, buf.Bytes()
+	}
+	base, archive := pack("one")
+	if err := sources.Put(base.SHA256, bytes.NewReader(archive)); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := pack("two")
+	var delta bytes.Buffer
+	if err := source.PackDelta(root, base.Entries, next.Entries, &delta, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	other := strings.Repeat("b", 64)
+
+	if code, _ := post(next.SHA256, base.SHA256, "eve_wrong", delta.Bytes()); code != 401 {
+		t.Errorf("bad token: %d", code)
+	}
+	if code, _ := post("../x", base.SHA256, f.tok, delta.Bytes()); code == 200 || code == 201 {
+		t.Errorf("bad digest: %d", code)
+	}
+	if code, _ := post(next.SHA256, "..%2Fx", f.tok, delta.Bytes()); code != 400 {
+		t.Errorf("bad base: %d", code)
+	}
+	if code, b := post(next.SHA256, other, f.tok, delta.Bytes()); code != 404 || !strings.Contains(b, "unknown_base") {
+		t.Errorf("unknown base: %d %s", code, b)
+	}
+	// A refusal gives nothing away about the base: not the digest that came out, nor the reason.
+	code, refusal := post(other, base.SHA256, f.tok, delta.Bytes())
+	if code != 422 || strings.Contains(refusal, next.SHA256) {
+		t.Errorf("wrong digest: %d %s", code, refusal)
+	}
+	if code, b := post(other, base.SHA256, f.tok, []byte("garbage")); code != 422 || b != refusal {
+		t.Errorf("garbage: %d %s", code, b)
+	}
+	sources.Free = func(string) (uint64, bool) { return 0, true }
+	f.s.Sources = sources
+	if code, b := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 503 || !strings.Contains(b, "busy") {
+		t.Errorf("no disk left: %d %s", code, b)
+	}
+	sources.Free = nil
+	f.s.Sources = sources
+	f.s.MaxUpload = 10
+	if code, _ := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 422 {
+		t.Errorf("over the upload cap: %d", code)
+	}
+	f.s.MaxUpload = 1 << 20
+	if sources.Has(next.SHA256) || sources.Has(other) {
+		t.Fatal("a refused delta was stored")
+	}
+	if code, b := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 201 || !sources.Has(next.SHA256) {
+		t.Errorf("delta: %d %s", code, b)
+	}
+	if code, _ := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 200 {
+		t.Errorf("already stored: %d", code)
 	}
 }
