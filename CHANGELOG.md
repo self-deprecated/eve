@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Webhooks: a dead host no longer delays the others
+- Notifications go to different hosts side by side, still one at a time and oldest first for one
+  host. Before, each delivery to a host that accepted but never answered held up every other one
+  for 10 s. Retries, backoff and the 24 h limit are unchanged.
+
 ### Jobs side by side; the phone one at a time
 - The server runs `slots` jobs at once (server.yml, default 2) instead of one. Each slot builds
   in derived data of its own (`derived/<app>/<verb>`, then `-2`, `-3` …), and a check takes a

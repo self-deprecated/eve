@@ -495,8 +495,12 @@ func (classifierAdapter) IsDuplicateUpload(log []byte) bool { return classify.Is
 
 type outboxAdapter struct{ st *store.Store }
 
-func (o outboxAdapter) Due(ctx context.Context, now time.Time, limit int) ([]notify.Delivery, error) {
-	rows, err := o.st.OutboxDue(ctx, now, limit)
+func (o outboxAdapter) DueHosts(ctx context.Context, now time.Time) ([]string, error) {
+	return o.st.OutboxDueHosts(ctx, now)
+}
+
+func (o outboxAdapter) Due(ctx context.Context, host string, now time.Time, limit int) ([]notify.Delivery, error) {
+	rows, err := o.st.OutboxDue(ctx, host, now, limit)
 	if err != nil {
 		return nil, err
 	}
