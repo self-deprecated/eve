@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 var testBundleRE = regexp.MustCompile(`"[^"\n]*\.xcdistributionlogs"`)
@@ -42,7 +43,7 @@ func TestExportNeverUploaded(t *testing.T) {
 	} {
 		dir := filepath.Join("testdata", "exports", name)
 		console := stage(t, read(t, dir, "console.log"), read(t, dir, "IDEDistribution.verbose.log"))
-		if got := ExportNeverUploaded(console); got != want {
+		if got := ExportNeverUploaded(console, time.Now()); got != want {
 			t.Errorf("%s: %v, want %v", name, got, want)
 		}
 	}
@@ -62,7 +63,7 @@ func TestExportNeverUploadedOnRealLogs(t *testing.T) {
 		}
 		seen++
 		console := stage(t, []byte("Created bundle at path \"x.xcdistributionlogs\".\n** EXPORT FAILED **\n"), log)
-		if got := ExportNeverUploaded(console); got != proven[name] {
+		if got := ExportNeverUploaded(console, time.Now()); got != proven[name] {
 			t.Errorf("%s: %v, want %v", name, got, proven[name])
 		}
 	}
@@ -93,14 +94,22 @@ func TestExportNeverUploadedNeedsEveryProof(t *testing.T) {
 		if c[0] == console && c[1] == log {
 			t.Fatalf("%s: the case changes nothing", name)
 		}
-		if ExportNeverUploaded(stage(t, []byte(c[0]), []byte(c[1]))) {
+		if ExportNeverUploaded(stage(t, []byte(c[0]), []byte(c[1])), time.Now()) {
 			t.Errorf("%s: counted as proof", name)
 		}
 	}
-	if !ExportNeverUploaded(stage(t, []byte(console), []byte(log))) {
+	if !ExportNeverUploaded(stage(t, []byte(console), []byte(log)), time.Now()) {
 		t.Error("the untouched log must be proof")
 	}
-	if ExportNeverUploaded([]byte(console)) {
+	if ExportNeverUploaded([]byte(console), time.Now()) {
 		t.Error("counted as proof without the distribution log")
+	}
+}
+
+func TestExportNeverUploadedIgnoresAnOlderLog(t *testing.T) {
+	dir := filepath.Join("testdata", "exports", "missing-profile")
+	console := stage(t, read(t, dir, "console.log"), read(t, dir, "IDEDistribution.verbose.log"))
+	if ExportNeverUploaded(console, time.Now().Add(time.Minute)) {
+		t.Error("a log written before the export began counted as proof")
 	}
 }

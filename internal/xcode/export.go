@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"time"
 )
 
 // maxDistributionLog bounds the distribution log ExportNeverUploaded reads; real ones are
@@ -31,18 +32,21 @@ var (
 	signingRE = regexp.MustCompile(`^(IDEProfileLocatorErrorDomain|IDECodesignResolverErrorDomain|IDEFoundation\..*\.Missing(Feature|Entitlement)Error)$`)
 )
 
-// ExportNeverUploaded reports whether console, the output of one failed Export, and the
+// ExportNeverUploaded reports whether console, the output of one failed Export exactly as printed
+// (redaction rewrites paths), and the
 // distribution log it names prove that xcodebuild gave up before its upload step, for a reason
 // another try won't change. That takes positive evidence: xcodebuild itself reported the failure,
 // its log names the step that failed, that step comes before the upload, and neither place shows
-// an upload. False means "not proven": the build may be at Apple (docs/design.md §5.5).
-func ExportNeverUploaded(console []byte) bool {
+// an upload. The log must have been written since started, when that Export began. False means
+// "not proven": the build may be at Apple (docs/design.md §5.5).
+func ExportNeverUploaded(console []byte, started time.Time) bool {
 	bundles := bundleRE.FindAllSubmatch(console, -1)
 	if len(bundles) != 1 || !bytes.Contains(console, []byte("** EXPORT FAILED **")) || containsAny(console, uploadSigns) {
 		return false
 	}
 	path := filepath.Join(string(bundles[0][1]), "IDEDistribution.verbose.log")
-	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() || fi.Size() > maxDistributionLog {
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() || fi.Size() > maxDistributionLog ||
+		fi.ModTime().Before(started.Truncate(time.Second)) {
 		return false
 	}
 	log, err := os.ReadFile(path)
