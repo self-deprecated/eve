@@ -16,18 +16,67 @@ const (
 	prepareLook = 500 * time.Millisecond // how often a preparation looks whether a job wants it gone
 )
 
-// Prepare boots the warm device that the next check will want, while no job is queued or running,
-// and makes it first if there is none: the one the last check used, if that was recent enough
-// (docs/design.md §6.5). The device is recorded before it boots, so a check that arrives takes
-// over the boot in progress by the usual way (Warm). A job that has no use for the device has it
-// stopped at once, until iOS has finished setting itself up.
+// WhileIdle readies the build Mac for the next check while no job is queued or running: first the
+// dyld shared cache of the runtime that check will use, then its device, never both at once, as a
+// cache takes many times longer to build beside a Simulator that boots without it. It reports false
+// if it is worth looking again in a while; say hears what it does.
+func (m *Manager) WhileIdle(ctx context.Context, tools xcode.Tools, say func(string)) (done bool, err error) {
+	tools.OnStart = nil // no job's process group
+	if jobs, err := m.active(ctx); err != nil || len(jobs) > 0 {
+		return false, err
+	}
+	ds, err := m.Store.Simulators(ctx)
+	if err != nil || len(ds) == 0 { // no check uses Simulators here
+		return true, err
+	}
+	look, stop := context.WithTimeout(ctx, time.Minute)
+	runtimes, err := tools.Runtimes(look)
+	stop()
+	if err != nil {
+		return true, err
+	}
+	deviceType, runtime, err := nextDevice(runtimes, lastChecked(ds))
+	if err != nil {
+		return true, err
+	}
+	m.EnsureCache(ctx, tools, runtimes, runtime, say)
+	if missing, err := tools.DyldCacheMissing(ctx, runtimes, runtime); err == nil && missing {
+		return true, ctx.Err() // nobody waits for a device that takes minutes to boot without it
+	}
+	note, done, err := m.prepare(ctx, tools, deviceType, runtime)
+	if note != "" {
+		say(note)
+	}
+	return done, err
+}
+
+// nextDevice is the device type and runtime that a check like the one that used last would pick now;
+// what checks pick by default if none is known.
+func nextDevice(runtimes []xcode.SimRuntime, last store.Simulator) (deviceType, runtime string, err error) {
+	want := ""
+	used, _, _ := strings.Cut(last.Kind, " ")
+	for _, r := range runtimes {
+		for _, t := range r.DeviceTypes {
+			if t.Identifier == used {
+				want = t.Name
+			}
+		}
+	}
+	runtime, deviceType, err = xcode.PickSimulator(runtimes, want)
+	return deviceType, runtime, err
+}
+
+// prepare boots the warm device that the next check will want, while no job is queued or running,
+// and makes it first if there is none, if a check used one recently enough (docs/design.md §6.5).
+// The device is recorded before it boots, so a check that arrives takes over the boot in progress
+// by the usual way (Warm). A job that has no use for the device has it stopped at once, until iOS
+// has finished setting itself up.
 //
 // The lifecycle lock is held for one simctl command at a time and never during the boot. note says
 // what was done, if anything; done is false if it is worth looking again in a while.
-func (m *Manager) Prepare(ctx context.Context, tools xcode.Tools) (note string, done bool, err error) {
-	tools.OnStart = nil // no job's process group
+func (m *Manager) prepare(ctx context.Context, tools xcode.Tools, deviceType, runtime string) (note string, done bool, err error) {
 	for {
-		d, next, err := m.choose(ctx, tools)
+		d, next, err := m.choose(ctx, tools, deviceType, runtime)
 		switch {
 		case err != nil || next == nothingToDo:
 			return "", true, err
@@ -48,8 +97,8 @@ const (
 	bootIt
 )
 
-// choose picks the device to prepare as Warm would for a check like the last one, or makes it.
-func (m *Manager) choose(ctx context.Context, tools xcode.Tools) (store.Simulator, step, error) {
+// choose picks the device to prepare as Warm would for a check on deviceType and runtime, or makes it.
+func (m *Manager) choose(ctx context.Context, tools xcode.Tools, deviceType, runtime string) (store.Simulator, step, error) {
 	none := store.Simulator{}
 	unlock, err := m.lock(ctx, true)
 	if err != nil {
@@ -87,7 +136,6 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools) (store.Simulato
 			return none, lookLater, nil
 		}
 	}
-	last := lastChecked(ds)
 	var candidates []store.Simulator
 	for _, d := range ds {
 		if d.Warm == "" {
@@ -97,7 +145,7 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools) (store.Simulato
 			candidates = []store.Simulator{d}
 			break
 		}
-		if d.Warm == last.Kind {
+		if d.Warm == deviceType+" "+runtime {
 			candidates = append(candidates, d)
 		}
 	}
@@ -121,8 +169,8 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools) (store.Simulato
 		}
 		return none, nothingToDo, nil
 	}
-	deviceType, runtime, _ := strings.Cut(last.Kind, " ")
-	d := store.Simulator{Name: xcode.SimulatorPrefix + "warm-after-" + last.JobID, JobID: last.JobID, Warm: last.Kind, PreparedAt: m.now()}
+	last := lastChecked(ds)
+	d := store.Simulator{Name: xcode.SimulatorPrefix + "warm-after-" + last.JobID, JobID: last.JobID, Warm: deviceType + " " + runtime, PreparedAt: m.now()}
 	if d.UDID, err = tools.CreateSimulator(ctx, d.Name, deviceType, runtime); err != nil {
 		return none, nothingToDo, err
 	}
@@ -131,7 +179,7 @@ func (m *Manager) choose(ctx context.Context, tools xcode.Tools) (store.Simulato
 }
 
 // bringUp boots d and stays with it until it has booted and settled, a check has taken it, or a
-// job has no use for it. It returns what Prepare does.
+// job has no use for it. It returns what prepare does.
 func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simulator) (string, bool, error) {
 	boot, stop := context.WithCancel(ctx)
 	booted, exited := make(chan error, 1), make(chan struct{})

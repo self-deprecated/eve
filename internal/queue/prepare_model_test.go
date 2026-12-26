@@ -77,6 +77,11 @@ func (w *slowSims) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 	defer w.mu.Unlock()
 	switch sub {
 	case "list":
+		if c.Args[3] == "runtimes" {
+			_, _ = io.WriteString(c.Stdout, `{"runtimes":[{"identifier":"iOS","platform":"iOS","version":"27.2","isAvailable":true,"supportedDeviceTypes":[
+				{"identifier":"iPhone","name":"iPhone","productFamily":"iPhone"},{"identifier":"iPad","name":"iPad","productFamily":"iPhone"}]}]}`)
+			return run.Result{}, nil
+		}
 		ds := []xcode.SimDevice{}
 		for _, d := range w.devs {
 			ds = append(ds, d.SimDevice)
@@ -328,7 +333,7 @@ func live(t *testing.T, hs []happening, prepare time.Duration) (out outcome) {
 					before := w.boots
 					w.mu.Unlock()
 					began := now()
-					_, ok, _ := m.Prepare(ctx, tools)
+					ok, _ := m.WhileIdle(ctx, tools, func(string) {})
 					w.mu.Lock()
 					defer w.mu.Unlock()
 					mu.Lock()

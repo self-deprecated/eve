@@ -610,14 +610,32 @@ bootable, renamed, missing, failing its reset, borrowed, or after 50 checks) is 
 replaced. So is the device of a check that failed for a reason other than its code (anything but
 `build.*`, `tests.*` or `test.failed`), since the device may be at fault. A cancelled check
 keeps it: the next reset stops what it left running. After 6 h unused a device is retired, all
-but the one kept for the next check (below). Retired devices join the per-job lifecycle: released, shut down, then deleted (operations).
+but the one kept for the next check (below). Retired devices join the per-job lifecycle: released,
+shut down, then deleted (operations).
 Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
+
+Simulator runtimes before iOS 27 also need a **dyld shared cache** that CoreSimulator keeps on the
+Mac per macOS build and runtime build (`/Library/Developer/CoreSimulator/Caches/dyld`). Apple has it
+rebuilt after a macOS update or a runtime install (Xcode 16.2 release notes), and lists a failed first
+boot after a macOS update as a known issue (Xcode 26.1). Booting without it does not build it: every
+process loads iOS for itself, and the 4-minute boot limit may fail. So before a check takes its
+device, eve looks for the files; if they are positively missing it runs `simctl runtime
+dyld_shared_cache update <runtime>`, under a lock, for at most 10 minutes and once per server
+process, and says so in an event. The server also does this while idle, for the runtime the next
+check would pick, if checks have used Simulators here (below). A state it cannot tell,
+or a failed build, changes nothing: the check goes on. A device that is already booted gains
+nothing until its next boot. The build comes before the boot, never beside it: on GitHub's Macs
+(December 2026) it took about 3 minutes or less alone, but 12 and 23 with a Simulator of the same
+runtime booting without the cache. A cancelled check leaves it running in CoreSimulator, and the next one
+joins it.
 
 **Prepared while idle.** A check that found no booted device used to boot one itself: the first
 of the day, after 50 checks, after a retirement, after the Mac restarted. The server now does so
-beforehand. After a start, and once the jobs that ran have ended, it looks at the device type
-and runtime of the last check that used a Simulator, and if that device is missing, stopped or
-worn (50 checks), it makes or boots one. The policy:
+beforehand. One idle routine runs after a start, once the jobs that ran have ended, and hourly. It
+picks what a check like the last one would (`PickSimulator`), builds that runtime's dyld shared
+cache if it is missing, and only then sees to the device: if that is missing, stopped or worn (50
+checks), it makes or boots one. If the cache is still missing, it boots nothing. The policy for the
+device (the cache only waits until nothing is queued or running):
 
 - Only if a check used a Simulator within `simulators.prepareWithin` (default 24 h; `0s` turns
   it off). One warm device then stays booted for that long after the last check, instead of 6 h;
@@ -634,8 +652,8 @@ worn (50 checks), it makes or boots one. The policy:
   tests once it builds) has it shut down within a second of starting, until 2 minutes after the
   boot began, when iOS's first-boot setup is over; after that it is a warm device like any other.
 
-Simulators are named `eve-warm-<job that created it>` (`eve-warm-after-<last job>` when prepared); exact UDID ownership is persisted before
-boot. The worker retries pending cleanup after a configurable idle period, with crash leases
+Simulators are named `eve-warm-<job that created it>` (`eve-warm-after-<last job>` when prepared);
+exact UDID ownership is persisted before boot. The worker retries pending cleanup after a configurable idle period, with crash leases
 released only after job recovery. Names alone never establish ownership. Timed borrow leases
 (`renew --for`, capped by the server) support another workflow or a human; settled records never
 trigger another shutdown after an external boot.
@@ -778,7 +796,7 @@ explicitly.
   expiry (warn at 30 days), WWDR G3 present, Xcode version and license, **time since the last
   successful signing** (there is no cheap "Xcode account signed in" probe; warn after 14 days),
   ASC key valid and agreements accepted (403 `REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`), devices
-  paired, disk space, Metal toolchain, `/usr/bin/rsync` first.
+  paired, disk space, the newest iOS runtime's dyld shared cache (§6.5), Metal toolchain, `/usr/bin/rsync` first.
 - New-app bootstrap stays a human checklist in `docs/new-app.md` for v1 (all four apps exist).
 
 ## 7. Configuration

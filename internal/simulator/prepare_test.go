@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +37,10 @@ type idleMac struct {
 	skipped time.Duration
 	made    int
 	deaf    int // shutdowns that fail
+	runtime string
+	built   int    // exit code of building the dyld shared cache
+	during  func() // called while it is built
+	said    []string
 }
 
 const bootTime = 40 * time.Second
@@ -47,7 +53,7 @@ func onIdleMac(t *testing.T, do func(x *idleMac)) {
 			t.Fatal(err)
 		}
 		defer func() { _ = st.Close() }()
-		x := &idleMac{t: t, st: st, devs: map[string]*xcode.SimDevice{}, ready: map[string]time.Time{}, power: "Now drawing from 'AC Power'", level: "1\n8"}
+		x := &idleMac{t: t, st: st, devs: map[string]*xcode.SimDevice{}, ready: map[string]time.Time{}, power: "Now drawing from 'AC Power'", level: "1\n8", runtime: `"version":"27.2"`}
 		x.m = &Manager{Store: st, DataDir: dir, Now: func() time.Time { return time.Now().Add(x.skipped) }}
 		x.tools = xcode.Tools{Runner: x}
 		j := x.job(api.VerbCheck, api.StateTesting)
@@ -73,10 +79,31 @@ func (x *idleMac) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 	case "plutil":
 		_, _ = io.WriteString(c.Stdout, "{}")
 		return run.Result{}, nil
+	case "sw_vers":
+		_, _ = io.WriteString(c.Stdout, "25G342\n")
+		return run.Result{}, nil
 	}
 	sub, id := c.Args[1], c.Args[2]
 	switch sub {
+	case "runtime": // dyld_shared_cache update
+		x.log = append(x.log, "cache")
+		x.mu.Unlock()
+		defer x.mu.Lock()
+		if x.during != nil {
+			x.during()
+		}
+		time.Sleep(3 * time.Minute)
+		if x.built != 0 {
+			return run.Result{ExitCode: x.built}, nil
+		}
+		dir := filepath.Join(xcode.DyldCaches, "25G342", "iOS.23F77")
+		return run.Result{}, errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "dyld_sim_shared_cache_arm64"), nil, 0o644))
 	case "list":
+		if c.Args[3] == "runtimes" {
+			_, err := fmt.Fprintf(c.Stdout, `{"runtimes":[{"identifier":"iOS","platform":"iOS","isAvailable":true,%s,"supportedDeviceTypes":[
+				{"identifier":"iPhone","name":"iPhone","productFamily":"iPhone"},{"identifier":"iPad","name":"iPad","productFamily":"iPhone"}]}]}`, x.runtime)
+			return run.Result{}, err
+		}
 		ds := []xcode.SimDevice{}
 		for _, d := range x.devs {
 			ds = append(ds, *d)
@@ -150,11 +177,12 @@ func (x *idleMac) gone() { delete(x.devs, x.devices()[0].UDID) }
 
 func (x *idleMac) prepare() (string, bool) {
 	x.t.Helper()
-	note, done, err := x.m.Prepare(context.Background(), x.tools)
+	x.said = nil
+	done, err := x.m.WhileIdle(context.Background(), x.tools, func(s string) { x.said = append(x.said, s) })
 	if err != nil {
 		x.t.Fatal(err)
 	}
-	return note, done
+	return strings.Join(x.said, "; "), done
 }
 
 func TestPrepareMakesTheDeviceTheNextCheckWants(t *testing.T) {
@@ -388,7 +416,7 @@ func TestShutdownLeavesAPreparedDeviceToTheNextServer(t *testing.T) {
 		x.gone()
 		ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		if _, _, err := x.m.Prepare(ctx, x.tools); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := x.m.WhileIdle(ctx, x.tools, func(string) {}); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
 		x.prepare()
@@ -453,4 +481,89 @@ func TestSweepKeepsOneWarmDeviceForTheNextCheckForADay(t *testing.T) {
 			t.Fatal("kept a prepared device for a check that did not come")
 		}
 	})
+}
+
+// uncached makes the runtime one that needs a dyld shared cache built on this Mac, and has none.
+func (x *idleMac) uncached() {
+	old := xcode.DyldCaches
+	xcode.DyldCaches = x.t.TempDir()
+	x.t.Cleanup(func() { xcode.DyldCaches = old })
+	x.runtime = fmt.Sprintf(`"version":"26.5","buildversion":"23F77","runtimeRoot":%q`, filepath.ToSlash(x.t.TempDir()))
+}
+
+func TestWhileIdleBuildsTheCacheBeforeItBootsADevice(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.uncached()
+		if _, done := x.prepare(); !done || !slices.Equal(x.log, []string{"cache", "create 2", "bootstatus 2"}) {
+			t.Fatalf("%v, said %q", x.log, x.said)
+		}
+	})
+}
+
+func TestNoDeviceIsBootedAheadWithoutItsCache(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.uncached()
+		x.built = 1
+		for range 2 {
+			if _, done := x.prepare(); !done || !slices.Equal(x.log, []string{"cache"}) {
+				t.Fatalf("%v, said %q", x.log, x.said)
+			}
+		}
+	})
+}
+
+func TestTheCacheIsBuiltWithPreparingOff(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		off := config.Duration(0)
+		x.m.Settings.PrepareWithin = &off
+		x.gone()
+		x.uncached()
+		if _, done := x.prepare(); !done || !slices.Equal(x.log, []string{"cache"}) {
+			t.Fatalf("%v, said %q", x.log, x.said)
+		}
+	})
+}
+
+// A check that comes while the cache is built waits for that build, then boots its own device: no
+// second build, and no device beside either.
+func TestACheckDuringTheCacheBuildFindsNothingInItsWay(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.uncached()
+		got := make(chan error, 1)
+		x.during = func() {
+			j := x.job(api.VerbCheck, api.StateTesting)
+			go func() {
+				runtimes, err := x.tools.Runtimes(context.Background())
+				if err == nil {
+					x.m.EnsureCache(context.Background(), x.tools, runtimes, "iOS", func(string) {})
+					_, _, err = x.m.Warm(context.Background(), x.tools, "iPhone", "iOS", j.ID)
+				}
+				got <- err
+			}()
+		}
+		_, done := x.prepare()
+		if err := <-got; err != nil || done {
+			t.Fatalf("%v, done %v", err, done)
+		}
+		if n := len(x.devices()); n != 2 || !slices.Equal(x.log, []string{"cache", "create 2", "bootstatus 2"}) {
+			t.Fatalf("%d devices, %v", n, x.log)
+		}
+	})
+}
+
+func TestTheNextDeviceIsWhatACheckWouldPickNow(t *testing.T) {
+	pro := xcode.SimDeviceType{Identifier: "p17", Name: "iPhone 17 Pro", ProductFamily: "iPhone"}
+	air := xcode.SimDeviceType{Identifier: "air", Name: "iPhone Air", ProductFamily: "iPhone"}
+	runtimes := []xcode.SimRuntime{
+		{Identifier: "iOS-26", Platform: "iOS", Version: "26.5", IsAvailable: true, DeviceTypes: []xcode.SimDeviceType{pro, air}},
+		{Identifier: "iOS-27", Platform: "iOS", Version: "27.0", IsAvailable: true, DeviceTypes: []xcode.SimDeviceType{pro, air}},
+	}
+	for kind, want := range map[string]string{"": "p17 iOS-27", "air iOS-26": "air iOS-27", "gone iOS-26": "p17 iOS-27"} {
+		if d, r, err := nextDevice(runtimes, store.Simulator{Kind: kind}); err != nil || d+" "+r != want {
+			t.Errorf("after %q: %s %s %v, want %s", kind, d, r, err, want)
+		}
+	}
 }
