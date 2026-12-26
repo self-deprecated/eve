@@ -514,7 +514,7 @@ func TestSourceDelta(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	if _, b := f.do(t, "GET", "/v1/version", f.tok, nil); !strings.Contains(string(b), `"sourceDelta": 1`) {
+	if _, b := f.do(t, "GET", "/v1/version", f.tok, nil); !strings.Contains(string(b), `"deltaFormat": "`+source.DeltaFormat()+`"`) {
 		t.Errorf("the server doesn't say it takes deltas: %s", b)
 	}
 	root := t.TempDir()
@@ -561,6 +561,13 @@ func TestSourceDelta(t *testing.T) {
 	if code, b := post(other, base.SHA256, f.tok, []byte("garbage")); code != 422 || b != refusal {
 		t.Errorf("garbage: %d %s", code, b)
 	}
+	sources.Free = func(string) (uint64, bool) { return 0, true }
+	f.s.Sources = sources
+	if code, b := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 503 || !strings.Contains(b, "busy") {
+		t.Errorf("no disk left: %d %s", code, b)
+	}
+	sources.Free = nil
+	f.s.Sources = sources
 	f.s.MaxUpload = 10
 	if code, _ := post(next.SHA256, base.SHA256, f.tok, delta.Bytes()); code != 422 {
 		t.Errorf("over the upload cap: %d", code)

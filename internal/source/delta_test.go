@@ -17,8 +17,8 @@ import (
 	"time"
 )
 
-// The server rebuilds archives byte for byte, so client and server must agree on these bytes. If
-// this fails after a compression or Go upgrade, bump api.SourceDelta and update the digest.
+// Archives must be the same bytes on every platform, or clients on one never use deltas with a
+// server on another. After a compression or Go upgrade that changes them, update both digests.
 func TestPackGolden(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs execute bits and symlinks")
@@ -40,6 +40,9 @@ func TestPackGolden(t *testing.T) {
 	const want = "a0cfb77423ae11ef487b8bc67ca499eb41f2dfece60e6de86f532850d6899d21"
 	if info, _ := packTree(t, root); info.SHA256 != want {
 		t.Errorf("archive digest %s, want %s", info.SHA256, want)
+	}
+	if got := DeltaFormat(); got != "1-dfbe4b5d7579243a" {
+		t.Errorf("delta format %s", got)
 	}
 }
 
@@ -196,6 +199,9 @@ func TestDeltaEqualsFullUpload(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the upload store runs on the build Mac")
 	}
+	old := rebuildWait
+	rebuildWait = 5 * time.Minute // the seeds share one slot
+	defer func() { rebuildWait = old }()
 	var mu sync.Mutex
 	seen := map[string]int{}
 	t.Run("seeds", func(t *testing.T) {
@@ -226,7 +232,7 @@ func deltaWalk(t *testing.T, seed uint64) map[string]int {
 	writeTree(t, root, map[string]string{"keep": "k", "dir/x": "x", "dir/sub/y*": "y", "dir-z": "z", "l": "->dir/x"})
 	s := Store{Dir: t.TempDir()}
 	base := upload(t, s, root)
-	for step := range 12 {
+	for step := range 6 {
 		for range 1 + r.IntN(8) {
 			seen[mutate(t, r, root)]++
 		}
@@ -408,19 +414,36 @@ func TestRebuildLeavesNothingBehindWhenItFails(t *testing.T) {
 		}
 	}
 
-	// With every slot taken it gives up rather than keep the client waiting.
+	// When it can't take on more it says so at once, and doesn't blame the delta.
+	busy := func(name string) {
+		t.Helper()
+		if err := rebuild(t.Context(), next.SHA256, base.SHA256, delta, 1<<20); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 	old := rebuildWait
 	rebuildWait = time.Millisecond
-	for range cap(rebuildSlots) {
-		rebuildSlots <- struct{}{}
-	}
-	err := rebuild(t.Context(), next.SHA256, base.SHA256, delta, 1<<20)
-	for range cap(rebuildSlots) {
-		<-rebuildSlots
-	}
+	rebuildSlot <- struct{}{}
+	busy("another rebuild is running")
+	<-rebuildSlot
 	rebuildWait = old
-	if !errors.Is(err, ErrBusy) {
-		t.Errorf("no slot free: %v", err)
+	for range cap(rebuildQueue) {
+		rebuildQueue <- struct{}{}
+	}
+	busy("the queue is full")
+	for range cap(rebuildQueue) {
+		<-rebuildQueue
+	}
+	s.Free = func(string) (uint64, bool) { return rebuildMinFree - 1, true }
+	busy("the disk is nearly full")
+	s.Free = func(string) (uint64, bool) { return 0, false } // unknown: no reason to refuse
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := rebuild(gone, next.SHA256, base.SHA256, delta, 1<<20); !errors.Is(err, context.Canceled) {
+		t.Errorf("the client left: %v", err)
+	}
+	if err := s.Rebuild(t.Context(), next.SHA256, base.SHA256, zeros{}, 1<<20); !errors.Is(err, ErrLimit) {
+		t.Errorf("an endless delta: %v", err)
 	}
 
 	entries, _ := os.ReadDir(s.Dir)

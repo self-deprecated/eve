@@ -28,6 +28,7 @@ import (
 	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/config"
 	"github.com/self-deprecated/eve/internal/queue"
+	"github.com/self-deprecated/eve/internal/source"
 	"github.com/self-deprecated/eve/internal/store"
 )
 
@@ -133,7 +134,7 @@ func tokenOf(r *http.Request) store.TokenInfo {
 }
 
 func (s *Server) version(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel, SourceDelta: api.SourceDelta})
+	writeJSON(w, http.StatusOK, api.VersionInfo{Version: s.Version, API: api.APILevel, DeltaFormat: source.DeltaFormat()})
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -186,11 +187,26 @@ func (s *Server) postDelta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
 		return
 	}
+	// Too large to be a delta: refused before it is received.
+	if r.ContentLength > source.MaxDeltaBytes {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", fmt.Sprintf("a delta may have at most %d bytes", source.MaxDeltaBytes))
+		return
+	}
 	err := s.Sources.Rebuild(r.Context(), sha, base, http.MaxBytesReader(w, r.Body, s.MaxUpload), s.MaxUpload)
 	if err != nil {
-		// The answer never says why: the reason, or the digest that came out instead, could tell
-		// the caller about a base it has not seen.
 		s.Log.Warn("source delta refused", "token", tokenOf(r).Name, "sha", sha, "base", base, "err", err)
+	}
+	// 404 and 503 pass; on anything else the client gives deltas a rest. That answer never says
+	// why: the reason, or the digest that came out instead, could tell the caller about a base it
+	// has not seen.
+	switch {
+	case errors.Is(err, source.ErrBusy):
+		writeErr(w, http.StatusServiceUnavailable, "busy", "the server can't rebuild a source now; upload it whole")
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		writeErr(w, http.StatusNotFound, "unknown_base", "the base source is not stored here (any more)")
+		return
+	case err != nil:
 		writeErr(w, http.StatusUnprocessableEntity, "bad_delta", "the delta does not give that source; upload it whole")
 		return
 	}

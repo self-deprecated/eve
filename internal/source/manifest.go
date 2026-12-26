@@ -14,6 +14,8 @@ import (
 type Manifest struct {
 	SHA256  string
 	Entries []Entry
+	// Refused is when a delta from this checkout last failed for a reason that would recur.
+	Refused time.Time
 }
 
 const (
