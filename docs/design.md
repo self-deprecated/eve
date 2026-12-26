@@ -158,6 +158,14 @@ one until it expires, §20); isolating one app's builds from another's credentia
   the job. On start, `serve` kills any surviving group from a previous run (after checking the
   pgid still belongs to a Eve child) **before** recovering jobs, so a requeued job never races
   an orphaned xcodebuild for DerivedData or provisioning state.
+- **Output held by a survivor.** A command's child can outlive it with the output pipe open. eve reads
+  the pipe itself (on Unix): what the command wrote is in the pipe when it exits, and is always
+  read. After that it waits for more until the pipe has been empty for 2 s (0.5 s if nothing is
+  left in the process group), 10 s at most. The survivor is not killed, and until those 10 s are over
+  its pipe is still read, and discarded, so it gets no broken pipe sooner than it would have. 2 s
+  because `simctl io recordVideo` was seen to pause for 1.4 s. After a cancel there is no quiet
+  limit, so a child handling SIGINT keeps its time; once everything left in the group ignores
+  SIGINT the group is killed.
 
 ### 4.2 Network and auth
 

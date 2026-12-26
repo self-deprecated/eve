@@ -43,6 +43,18 @@
 - A server that died with several jobs running stops their leftover processes side by side at the
   next start. Jobs resume after at most 20 s, not 20 s per leftover that ignores the interrupt.
 
+### No 10 s wait after a script that leaves something running
+- When a `pre` or `exec` command exits but a process it started still holds its output (`metro &`,
+  `log stream &`), eve stops waiting once that output has been quiet for 2 s, or 0.5 s if the
+  process left the command's process group. It used to wait 10 s; that is still the limit for one
+  that keeps writing. **Such a process's output after a longer silence is no longer in the log.**
+  It is left running as before.
+- Everything the command itself wrote is kept however slowly the log is written. Up to 64 KB could
+  be lost when writing took longer than those 10 s.
+- Cancelling a job no longer waits up to 10 s for a background child that ignores SIGINT, as a
+  shell's `work &` does: it is killed once only such processes are left. One that handles SIGINT
+  keeps its time to clean up.
+
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
   instead of reading and sorting every job ever run; a job's deliveries, a new check looking for

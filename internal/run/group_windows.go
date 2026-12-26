@@ -21,3 +21,5 @@ func killGroup(pid int) {
 func groupAlive(int) bool { return false }
 
 func ownedByUs(int) bool { return false }
+
+func allIgnoreSIGINT(int) bool { return false }
