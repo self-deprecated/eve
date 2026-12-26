@@ -610,8 +610,8 @@ bootable, renamed, missing, failing its reset, borrowed, or after 50 checks) is 
 replaced. So is the device of a check that failed for a reason other than its code (anything but
 `build.*`, `tests.*` or `test.failed`), since the device may be at fault. A cancelled check
 keeps it: the next reset stops what it left running. After 6 h unused a device is retired,
-unless `prepareWithin` keeps one for the next check (below). Retired devices join the per-job lifecycle: released,
-shut down, then deleted (operations).
+unless `prepareWithin` keeps one for the next check (below). Retired devices join the per-job
+lifecycle: released, shut down, then deleted (operations).
 Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
 
 Simulator runtimes before iOS 27 also need a **dyld shared cache** that CoreSimulator keeps on the
