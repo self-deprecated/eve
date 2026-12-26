@@ -54,7 +54,7 @@ type Queue struct {
 	Maintain func(context.Context)
 	// Prepare readies what the next job will need while the server is idle: after a start, once the
 	// jobs that ran have ended, and hourly. It runs beside the worker without the host lock, so jobs and
-	// `eve run` start meanwhile, and it must make way for them itself. It reports whether it is
+	// `eve run` start meanwhile, and it must stay out of their way itself. It reports whether it is
 	// done; if not, it is called again a minute later.
 	Prepare func(context.Context) bool
 	// Slots is how many jobs run at once (at least one).

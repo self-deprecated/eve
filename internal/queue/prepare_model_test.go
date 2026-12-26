@@ -120,7 +120,7 @@ func (w *slowSims) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 	case "boot", "bootstatus":
 		if d.State == "Shutdown" {
 			w.boots++
-			d.State, d.left = "Booted", 15*time.Second
+			d.State, d.left, d.bg = "Booted", 15*time.Second, false // new processes
 			if !d.booted {
 				d.left = 28 * time.Second
 			}

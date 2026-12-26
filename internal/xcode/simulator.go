@@ -313,12 +313,8 @@ func (t Tools) AwaitBoot(ctx context.Context, id string, limit time.Duration) er
 	return t.simctl(boot, nil, "bootstatus", id, "-b")
 }
 
-// minCores is how many cores a Mac needs to carry a Simulator nobody waits for. A first boot keeps
-// four to five busy: with fewer in all, even stopping it again takes minutes.
-const minCores = 6
-
-// Strain says why this Mac should not carry an idle Simulator now: it is too small, macOS reports
-// memory pressure, or it runs on battery. It is empty if none holds or none can be told.
+// Strain says why this Mac should not carry an idle Simulator now: macOS reports memory pressure,
+// or it runs on battery. It is empty if neither holds or neither can be told.
 func (t Tools) Strain(ctx context.Context) string {
 	ask := func(name string, args ...string) string {
 		var out bytes.Buffer
@@ -329,11 +325,9 @@ func (t Tools) Strain(ctx context.Context) string {
 		return out.String()
 	}
 	// The pressure level is 1 for normal, 2 for a warning, 4 for critical.
-	var pressure, cores int
-	_, _ = fmt.Sscan(ask("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "hw.ncpu"), &pressure, &cores)
+	pressure := 0
+	_, _ = fmt.Sscan(ask("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"), &pressure)
 	switch {
-	case cores > 0 && cores < minCores:
-		return "too few cores"
 	case pressure > 1:
 		return "memory pressure"
 	case strings.Contains(ask("/usr/bin/pmset", "-g", "batt"), "'Battery Power'"):

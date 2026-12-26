@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/self-deprecated/eve/internal/store"
@@ -57,14 +56,6 @@ func (m *Manager) Warm(ctx context.Context, tools xcode.Tools, deviceType, runti
 			return d.UDID, "took the Simulator prepared while eve was idle", nil
 		}
 		return d.UDID, fmt.Sprintf("reset the warm Simulator (check %d on it)", d.Uses+1), nil
-	}
-	// A device being prepared for another kind of check would compete with this one's boot.
-	var stopping sync.WaitGroup
-	defer stopping.Wait() // under the lifecycle lock; it takes less time than a boot
-	for _, d := range ds {
-		if d.Warm != "" && d.Warm != key && m.now().Sub(d.PreparedAt) < idleLimit && !m.inUse(ctx, d, job) {
-			stopping.Go(func() { m.abandon(ctx, tools, d) })
-		}
 	}
 	name := xcode.SimulatorPrefix + "warm-" + job
 	id, err = tools.CreateSimulator(ctx, name, deviceType, runtime)

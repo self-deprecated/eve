@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/self-deprecated/eve/internal/api"
 	"github.com/self-deprecated/eve/internal/store"
 	"github.com/self-deprecated/eve/internal/xcode"
 )
@@ -14,7 +13,7 @@ const (
 	bootLimit   = 4 * time.Minute        // a check that takes over a boot gives it up after this
 	idleLimit   = 10 * time.Minute       // the same while nobody waits: in the background it is slower
 	settleTime  = 2 * time.Minute        // after a boot, until iOS's own setup is over
-	prepareLook = 500 * time.Millisecond // how often a preparation looks whether a job wants it gone
+	prepareLook = 500 * time.Millisecond // how often a preparation looks whether a check has the device
 )
 
 // WhileIdle readies the build Mac for the next check while no job is queued or running: first the
@@ -32,9 +31,10 @@ func (m *Manager) WhileIdle(ctx context.Context, tools xcode.Tools, say func(str
 	}
 	look, stop := context.WithTimeout(ctx, time.Minute)
 	runtimes, err := tools.Runtimes(look)
+	late := look.Err() != nil
 	stop()
 	if err != nil {
-		return true, err
+		return !late, err // a Mac too busy to answer will have time later
 	}
 	deviceType, runtime, err := nextDevice(runtimes, lastChecked(ds))
 	if err != nil {
@@ -70,8 +70,8 @@ func nextDevice(runtimes []xcode.SimRuntime, last store.Simulator) (deviceType, 
 // prepare boots the warm device that the next check will want, while no job is queued or running,
 // and makes it first if there is none, if a check used one recently enough (docs/design.md §6.5).
 // The device is recorded before it boots, so a check that arrives takes over the boot in progress
-// by the usual way (Warm). A job that has no use for the device has it stopped at once, until iOS
-// has finished setting itself up.
+// by the usual way (Warm). Any other job goes before the boot, which is in the background band, and
+// is no more in its way than the warm device that stays booted after every check.
 //
 // The lifecycle lock is held for one simctl command at a time and never during the boot. note says
 // what was done, if anything; done is false if it is worth looking again in a while.
@@ -200,8 +200,8 @@ func (m *Manager) begin(ctx context.Context, tools xcode.Tools, d store.Simulato
 	return err
 }
 
-// bringUp stays with the boot of d until it has booted and settled, a check has taken it, or a
-// job has no use for it. It returns what prepare does.
+// bringUp stays with the boot of d until it has booted and settled, or a check has taken it. It
+// returns what prepare does.
 func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simulator) (string, bool, error) {
 	boot, stop := context.WithCancel(ctx)
 	booted, exited := make(chan error, 1), make(chan struct{})
@@ -219,80 +219,39 @@ func (m *Manager) bringUp(ctx context.Context, tools xcode.Tools, d store.Simula
 	defer look.Stop()
 	var ready time.Time
 	for {
-		var failed error
 		select {
 		case <-ctx.Done():
 			return "", true, ctx.Err()
-		case failed = <-booted:
+		case err := <-booted:
+			if err != nil && ctx.Err() == nil {
+				m.giveUp(ctx, tools, d)
+				return "", true, err
+			}
 			ready = m.now()
 		case <-look.C:
 		}
-		if ctx.Err() != nil {
-			return "", true, ctx.Err()
+		ds, err := m.Store.Simulators(ctx)
+		switch {
+		case err != nil:
+			return "", true, err
+		case !m.untaken(ds, d):
+			return "the Simulator being prepared was taken over", true, nil
+		case !ready.IsZero() && m.now().Sub(ready) >= settleTime:
+			return "prepared a Simulator for the next check", true, nil
 		}
-		if failed == nil {
-			ds, err := m.Store.Simulators(ctx)
-			if err != nil {
-				return "", true, err
-			}
-			if !m.untaken(ds, d) {
-				return "the Simulator being prepared was taken over", true, nil
-			}
-			if m.wanted(ctx, ds) {
-				if !ready.IsZero() && m.now().Sub(ready) >= settleTime {
-					return "prepared a Simulator for the next check", true, nil
-				}
-				continue
-			}
-		}
-		if m.giveUp(ctx, tools, d, failed != nil) {
-			return "stopped preparing a Simulator: a job needs the build Mac", failed != nil, failed
-		}
-		if failed != nil {
-			return "", true, failed // a check has it, and sees for itself
-		}
-		// Not stopped, on a Mac too busy for it: try again, for the job's sake.
 	}
 }
 
-// giveUp stops device d unless a check has taken it, or may want it after all, or somebody
-// borrowed it. It reports whether d is gone.
-func (m *Manager) giveUp(ctx context.Context, tools xcode.Tools, d store.Simulator, broken bool) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.Settings.ShutdownWithin())
-	defer cancel()
+// giveUp retires device d, which did not boot, unless a check has it, which sees for itself.
+func (m *Manager) giveUp(ctx context.Context, tools xcode.Tools, d store.Simulator) {
 	unlock, err := m.lock(ctx, true)
 	if err != nil {
-		return false
+		return
 	}
 	defer unlock()
-	ds, err := m.Store.Simulators(ctx)
-	if err != nil || !m.untaken(ds, d) || !broken && m.wanted(ctx, ds) {
-		return false
+	if ds, err := m.Store.Simulators(ctx); err == nil && m.untaken(ds, d) {
+		m.retire(ctx, tools, d, "")
 	}
-	if broken {
-		return m.retire(ctx, tools, d, "")
-	}
-	return m.abandon(ctx, tools, d)
-}
-
-// abandon stops a device being prepared, and reports whether it did. It asks for nothing first: a
-// boot can keep the Mac so busy that each simctl command takes long. A new device is then retired,
-// its first boot cut short; one that checks have used stays warm, to be booted again. The caller
-// holds the lifecycle lock and knows that no unfinished job has d.
-func (m *Manager) abandon(ctx context.Context, tools xcode.Tools, d store.Simulator) bool {
-	if m.protected(d) {
-		return true // whoever borrowed it has it now
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.Settings.ShutdownWithin())
-	defer cancel()
-	tools.OnStart = nil
-	if tools.ShutdownSimulator(ctx, d.UDID) != nil {
-		return false
-	}
-	if d.Uses == 0 {
-		return m.retire(ctx, tools, d, "")
-	}
-	return m.Store.SetSimulatorPrepared(ctx, d.UDID, time.Time{}) == nil
 }
 
 // untaken reports whether d is still being prepared, for no check in particular.
@@ -315,34 +274,6 @@ func (m *Manager) active(ctx context.Context) ([]store.Job, error) {
 		}
 	}
 	return out, err
-}
-
-// wanted reports whether preparing a device is still of use: no job is active, or one is that may
-// yet take it. A check that has reached its tests has a device of its own recorded, or is about to
-// take this one; one that is building has no tests.
-func (m *Manager) wanted(ctx context.Context, ds []store.Simulator) bool {
-	jobs, err := m.active(ctx)
-	if err != nil || len(jobs) == 0 {
-		return true
-	}
-	has := map[string]bool{}
-	for _, d := range ds {
-		has[d.JobID] = has[d.JobID] || d.Warm != ""
-	}
-	for _, j := range jobs {
-		if j.Verb != api.VerbCheck {
-			continue
-		}
-		switch j.State {
-		case api.StateQueued, api.StatePreparing:
-			return true
-		case api.StateTesting:
-			if !has[j.ID] {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // bootLeft is how long a check waits for a prepared device.

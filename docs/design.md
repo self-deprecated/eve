@@ -609,8 +609,8 @@ erasing brings the first-boot setup back. A device that cannot be reused (not bo
 bootable, renamed, missing, failing its reset, borrowed, or after 50 checks) is retired and
 replaced. So is the device of a check that failed for a reason other than its code (anything but
 `build.*`, `tests.*` or `test.failed`), since the device may be at fault. A cancelled check
-keeps it: the next reset stops what it left running. After 6 h unused a device is retired, all
-but the one kept for the next check (below). Retired devices join the per-job lifecycle: released,
+keeps it: the next reset stops what it left running. After 6 h unused a device is retired,
+unless `prepareWithin` keeps one for the next check (below). Retired devices join the per-job lifecycle: released,
 shut down, then deleted (operations).
 Nobody had borrowed a failed check's device in 1,020 checks, so failed checks no longer keep one.
 
@@ -637,20 +637,23 @@ cache if it is missing, and only then sees to the device: if that is missing, st
 checks), it makes or boots one. If the cache is still missing, it boots nothing. The policy for the
 device (the cache only waits until nothing is queued or running):
 
-- Only if a check used a Simulator within `simulators.prepareWithin` (default 24 h; `0s` turns
-  it off). One warm device then stays booted for that long after the last check, instead of 6 h;
-  others still go after 6 h, and so does this one on a small Mac, under memory pressure or on
-  battery. `6h` restores the old limit. The cost is an idle device's memory overnight.
-- Never on a Mac with fewer than 6 cores: a first boot takes four to five, and on a 3-core Mac a
-  small job that met one took 2 to 3 minutes instead of seconds, as even stopping the device did.
+- Only if a check used a Simulator within `simulators.prepareWithin` (default 6 h, as long as a used
+  device stays booted anyway, so nothing stays booted longer than without this; `0s` turns it off).
+  Set longer, say `24h`, it also keeps that one device booted for as long, so that the first check
+  of a day finds it, for 2 to 3 GB of memory overnight; other devices still go after 6 h, and so
+  does this one under memory pressure or on battery.
+- In macOS's background band (`setpriority(PRIO_DARWIN_BG)` on the device's `launchd_sim`, which its
+  processes inherit), so that a job that comes meanwhile goes first; a device that can't be put there
+  is stopped again. On a 3-core GitHub Mac (December 2026) a trivial `exec` took 46 and 121 s during
+  a first boot at normal priority, and 0.3 to 0.6 s during one in the background. A check takes its
+  device out before it uses it, or makes a new one.
 - At most one, and not while a retired device has yet to shut down; only with nothing queued or
   running (`eve run` included); never under memory pressure
   (`kern.memorystatus_vm_pressure_level`) or on battery (`pmset`). It looks again in a minute.
 - It never holds the host lock, and the lifecycle lock only for single `simctl` commands. The
   device is recorded before it boots, so a check that wants one takes over the boot in progress
-  by the usual path. A job with no use for it (another verb, another device, a check without
-  tests once it builds) has it shut down within a second of starting, until 2 minutes after the
-  boot began, when iOS's first-boot setup is over; after that it is a warm device like any other.
+  by the usual path. Other jobs leave the boot alone: once booted, it is a warm device like the one
+  every check leaves behind.
 
 Simulators are named `eve-warm-<job that created it>` (`eve-warm-after-<last job>` when prepared);
 exact UDID ownership is persisted before boot. The worker retries pending cleanup after a configurable idle period, with crash leases

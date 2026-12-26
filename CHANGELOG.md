@@ -5,10 +5,11 @@
 ### A Simulator ready before the check needs it
 - An idle server boots the Simulator the next check will want, or replaces one used for 50
   checks, instead of leaving that to the check. It does so only if a check used one within
-  `simulators.prepareWithin` (default 24h; `0s` turns it off), one device at a time, never while a
-  job is queued or running, under memory pressure, on battery or with fewer than 6 cores. A check
-  that arrives meanwhile takes the boot over; any other job stops it.
-- That one device now stays booted for `prepareWithin` after the last check, not 6 h.
+  `simulators.prepareWithin` (default 6h; `0s` turns it off), one device at a time, never while a
+  job is queued or running, under memory pressure or on battery. A check that arrives meanwhile
+  takes the boot over.
+- It boots at background priority, so that other jobs go first. Nothing stays booted longer than
+  before, unless `prepareWithin` is set to more than 6h: then one device does.
 
 ### Simulators after a macOS update
 - iOS runtimes before 27 need a dyld shared cache that macOS updates and new runtimes leave missing.

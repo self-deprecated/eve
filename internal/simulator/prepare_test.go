@@ -24,25 +24,27 @@ import (
 
 // idleMac is a build Mac on which one check has used a warm device. Boots take 40 s.
 type idleMac struct {
-	t       *testing.T
-	m       *Manager
-	st      *store.Store
-	tools   xcode.Tools
-	mu      sync.Mutex
-	devs    map[string]*xcode.SimDevice
-	ready   map[string]time.Time
-	log     []string // commands that change a device
-	power   string
-	level   string
-	skipped time.Duration
-	made    int
-	deaf    int // shutdowns that fail
-	runtime string
-	built   int    // exit code of building the dyld shared cache
-	during  func() // called while it is built
-	said    []string
-	bg      map[int]bool // process of a device → in the background
-	bgFails func(on bool) bool
+	t        *testing.T
+	m        *Manager
+	st       *store.Store
+	tools    xcode.Tools
+	mu       sync.Mutex
+	devs     map[string]*xcode.SimDevice
+	ready    map[string]time.Time
+	log      []string // commands that change a device
+	power    string
+	level    string
+	skipped  time.Duration
+	made     int
+	deaf     int // shutdowns that fail
+	runtime  string
+	built    int    // exit code of building the dyld shared cache
+	during   func() // called while it is built
+	said     []string
+	bg       map[int]bool // process of a device → in the background
+	bgFails  func(on bool) bool
+	stuck    bool // boots never end
+	slowList time.Duration
 }
 
 const bootTime = 40 * time.Second
@@ -55,7 +57,7 @@ func onIdleMac(t *testing.T, do func(x *idleMac)) {
 			t.Fatal(err)
 		}
 		defer func() { _ = st.Close() }()
-		x := &idleMac{t: t, st: st, devs: map[string]*xcode.SimDevice{}, ready: map[string]time.Time{}, power: "Now drawing from 'AC Power'", level: "1\n8", runtime: `"version":"27.2"`}
+		x := &idleMac{t: t, st: st, devs: map[string]*xcode.SimDevice{}, ready: map[string]time.Time{}, power: "Now drawing from 'AC Power'", level: "1", runtime: `"version":"27.2"`}
 		x.m = &Manager{Store: st, DataDir: dir, Now: func() time.Time { return time.Now().Add(x.skipped) }}
 		x.tools = xcode.Tools{Runner: x}
 		j := x.job(api.VerbCheck, api.StateTesting)
@@ -121,6 +123,13 @@ func (x *idleMac) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		return run.Result{}, errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "dyld_sim_shared_cache_arm64"), nil, 0o644))
 	case "list":
 		if c.Args[3] == "runtimes" {
+			if x.slowList > 0 {
+				select {
+				case <-ctx.Done():
+					return run.Result{ExitCode: -1}, ctx.Err()
+				case <-time.After(x.slowList):
+				}
+			}
 			_, err := fmt.Fprintf(c.Stdout, `{"runtimes":[{"identifier":"iOS","platform":"iOS","isAvailable":true,%s,"supportedDeviceTypes":[
 				{"identifier":"iPhone","name":"iPhone","productFamily":"iPhone"},{"identifier":"iPad","name":"iPad","productFamily":"iPhone"}]}]}`, x.runtime)
 			return run.Result{}, err
@@ -156,7 +165,7 @@ func (x *idleMac) Run(ctx context.Context, c run.Cmd) (run.Result, error) {
 		select {
 		case <-ctx.Done():
 			return run.Result{ExitCode: -1}, ctx.Err()
-		case <-time.After(left):
+		case <-time.After(left + map[bool]time.Duration{true: time.Hour}[x.stuck]):
 			return run.Result{}, nil
 		}
 	}
@@ -278,75 +287,52 @@ func TestACheckTakesOverABootInProgress(t *testing.T) {
 	}
 }
 
-func TestPreparingMakesWayForAJobThatHasNoUseForIt(t *testing.T) {
-	for _, c := range []struct {
-		name, state string
-		verb        api.Verb
-		job         api.State
-	}{
-		{"exec, new device", "new", api.VerbExec, api.StatePreparing},
-		{"exec, stopped device", "stopped", api.VerbExec, api.StatePreparing},
-		{"check without tests", "new", api.VerbCheck, api.StateBuilding},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			onIdleMac(t, func(x *idleMac) {
-				if c.state == "new" {
-					x.gone()
-				} else {
-					x.devs[x.devices()[0].UDID].State = "Shutdown"
-				}
-				var retry bool
-				done := make(chan time.Time)
-				go func() { _, ok := x.prepare(); retry = !ok; done <- time.Now() }()
-				time.Sleep(10 * time.Second)
-				began := time.Now()
-				x.job(c.verb, c.job)
-				if took := (<-done).Sub(began); took > time.Second || !retry {
-					t.Fatalf("gave up after %v, to be tried again: %v", took, retry)
-				}
-				for _, d := range x.devs {
-					if d.State != "Shutdown" {
-						t.Fatalf("left %+v", d)
-					}
-				}
-				ds := x.devices()
-				if d := ds[len(ds)-1]; (d.Warm != "") != (c.state == "stopped") || d.Warm != "" && !d.PreparedAt.IsZero() {
-					t.Fatalf("%+v", d)
-				}
-			})
-		})
-	}
-}
-
-func TestPreparingKeepsTryingToMakeWay(t *testing.T) {
+// Neither a job without a Simulator nor a check on another one waits for an idle boot or ends it.
+func TestOtherJobsLeaveAnIdleBootAlone(t *testing.T) {
 	onIdleMac(t, func(x *idleMac) {
 		x.gone()
-		done := make(chan struct{})
-		go func() { x.prepare(); close(done) }()
+		done := make(chan string)
+		go func() { note, _ := x.prepare(); done <- note }()
 		time.Sleep(5 * time.Second)
-		x.deaf = 3
-		began := time.Now()
 		x.job(api.VerbExec, api.StateRunning)
-		<-done
-		if d := x.devices()[1]; time.Since(began) > 5*time.Second || !d.Settled || x.devs[d.UDID].State != "Shutdown" {
-			t.Fatalf("after %v: %+v", time.Since(began), d)
+		j := x.job(api.VerbCheck, api.StateTesting)
+		began := time.Now()
+		id, _, err := x.m.Warm(context.Background(), x.tools, "iPad", "iOS", j.ID)
+		if took := time.Since(began); err != nil || took > bootTime+time.Second || x.bg[int(id[35]-'0')] {
+			t.Fatalf("%v after %v, background %v", err, took, x.bg)
+		}
+		if note := <-done; !strings.Contains(note, "prepared a Simulator") {
+			t.Fatal(note)
+		}
+		for _, d := range x.devs {
+			if d.State != "Booted" {
+				t.Fatalf("%+v", d)
+			}
 		}
 	})
 }
 
-func TestACheckOnAnotherDeviceStopsTheOneBeingPrepared(t *testing.T) {
+func TestADeviceThatNeverBootsIsGivenUp(t *testing.T) {
 	onIdleMac(t, func(x *idleMac) {
 		x.gone()
-		done := make(chan struct{})
-		go func() { x.prepare(); close(done) }()
-		time.Sleep(10 * time.Second)
-		j := x.job(api.VerbCheck, api.StateTesting)
-		id, _, err := x.m.Warm(context.Background(), x.tools, "iPad", "iOS", j.ID)
-		<-done
-		for _, d := range x.devs {
-			if err != nil || (d.State == "Booted") != (d.UDID == id) {
-				t.Fatalf("%v %+v, the check has %s", err, d, id)
-			}
+		x.stuck = true
+		if _, err := x.m.WhileIdle(context.Background(), x.tools, func(string) {}); err == nil {
+			t.Fatal("no error")
+		}
+		if d := x.devices()[1]; d.Warm != "" || !d.Settled {
+			t.Fatalf("%+v", d)
+		}
+	})
+}
+
+// simctl took over a minute to answer on a Mac still busy with a boot: that must not cost the hour
+// until the next look.
+func TestABusyMacIsLookedAtAgainSoon(t *testing.T) {
+	onIdleMac(t, func(x *idleMac) {
+		x.gone()
+		x.slowList = 2 * time.Minute
+		if done, err := x.m.WhileIdle(context.Background(), x.tools, func(string) {}); done || err == nil {
+			t.Fatal(done, err)
 		}
 	})
 }
@@ -378,8 +364,7 @@ func TestPrepareBootsNothingUnasked(t *testing.T) {
 		{"cleanup off", func(x *idleMac) { x.m.Settings.IdleTimeout, x.m.Settings.DeleteAfter = &zero, &zero }, true},
 		{"no check for 6 hours", func(x *idleMac) { x.skipped = 6 * time.Hour }, true},
 		{"no check within the setting", func(x *idleMac) { x.m.Settings.PrepareWithin, x.skipped = &short, time.Hour }, true},
-		{"memory pressure", func(x *idleMac) { x.level = "2\n8" }, false},
-		{"too few cores", func(x *idleMac) { x.level = "1\n4" }, false},
+		{"memory pressure", func(x *idleMac) { x.level = "2" }, false},
 		{"on battery", func(x *idleMac) { x.power = "Now drawing from 'Battery Power'" }, false},
 		{"a job runs", func(x *idleMac) { x.job(api.VerbExec, api.StateRunning) }, false},
 		{"another device still to be shut down", func(x *idleMac) {
@@ -551,7 +536,7 @@ func TestSweepKeepsOneWarmDeviceForTheNextCheckForADayIfAsked(t *testing.T) {
 	})
 	onIdleMac(t, func(x *idleMac) {
 		x.m.Settings.PrepareWithin = &day
-		x.skipped, x.level = WarmIdle, "4\n8"
+		x.skipped, x.level = WarmIdle, "4"
 		if n := booted(x); n != 0 {
 			t.Fatal("kept a device past WarmIdle under memory pressure")
 		}
