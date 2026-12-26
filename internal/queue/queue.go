@@ -379,12 +379,13 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 	jc := q.newJobCtx(jctx, j)
 	jc.stop, jc.derived = ctx, derived
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		cancel()
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		delete(q.derived, q.derivedData(j.App, j.Verb, derived))
 		q.mu.Unlock()
 	}()
@@ -393,7 +394,7 @@ func (q *Queue) exec(ctx context.Context, j store.Job, derived int) {
 		return
 	}
 	err := p.Run(jc)
-	q.settle(jc, err)
+	q.settle(jc, r, err)
 }
 
 func (q *Queue) cancelledByUser(id string) bool {
@@ -408,6 +409,14 @@ func (q *Queue) cancelledByUser(id string) bool {
 	return r.byUser
 }
 
+// forgetLocked drops job id's runner r; q.mu is held. A parked job's watcher may have taken its
+// place while the worker was still finishing, and must stay for Cancel to find.
+func (q *Queue) forgetLocked(id string, r *running) {
+	if q.running[id] == r {
+		delete(q.running, id)
+	}
+}
+
 func (q *Queue) runner(id string) *running {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -415,11 +424,8 @@ func (q *Queue) runner(id string) *running {
 }
 
 // settle makes sure a job that returned from its pipeline is terminal or parked.
-func (q *Queue) settle(jc *JobCtx, err error) {
-	byUser := false
-	if r := q.runner(jc.Job.ID); r != nil {
-		byUser = r.settle()
-	}
+func (q *Queue) settle(jc *JobCtx, r *running, err error) {
+	byUser := r.settle()
 	cur, gerr := jc.stored()
 	if gerr != nil {
 		q.Log.Error("settle", "job", jc.Job.ID, "err", gerr)
@@ -477,17 +483,18 @@ func (q *Queue) watch(ctx context.Context, j store.Job) {
 	jc := q.newJobCtx(jctx, j)
 	jc.stop = ctx
 	q.mu.Lock()
-	q.running[j.ID] = &running{cancel: cancel}
+	r := &running{cancel: cancel}
+	q.running[j.ID] = r
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
-		delete(q.running, j.ID)
+		q.forgetLocked(j.ID, r)
 		q.mu.Unlock()
 	}()
 	if err := p.Watch(jc); err != nil {
 		q.Log.Warn("watcher", "job", j.ID, "err", err)
 	}
-	if r := q.runner(j.ID); r != nil && r.settle() {
+	if r.settle() {
 		if cur, err := jc.stored(); err == nil && !cur.State.Terminal() {
 			_ = jc.finishDetached(api.StateCancelled, "cancelled", nil)
 		}

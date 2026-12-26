@@ -7,6 +7,8 @@
   can, at most 15 s after there is space. Such a job used to stay `building` forever, and
   `eve wait` with it, until the server restarted. A TestFlight upload that worked is followed, not
   reported as failed, and queued jobs stay queued.
+- Cancelling a TestFlight job just after its upload stops eve from following the build. Its watcher could
+  go on with the cancelled job.
 
 ### Job lists stay fast as history grows
 - `eve status` and `eve jobs` read only the jobs they show, through new indexes in `eve.db`,
